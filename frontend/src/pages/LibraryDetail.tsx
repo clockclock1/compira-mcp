@@ -3,6 +3,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import { api, Component, Library, SyncTask } from "../api/client";
 import AlertBanner from "../components/AlertBanner";
 import Modal from "../components/Modal";
+import { openSse } from "../lib/sse";
 
 export default function LibraryDetail() {
   const { id } = useParams<{ id: string }>();
@@ -23,6 +24,8 @@ export default function LibraryDetail() {
   const alertRef = useRef<HTMLDivElement>(null);
   const watchedTasks = useRef<Set<string>>(new Set());
   const seenFailedTasks = useRef<Set<string>>(new Set());
+  const wasRunning = useRef(false);
+  const lastLiveCount = useRef<number | null>(null);
 
   const load = useCallback(() => {
     if (!id) return;
@@ -40,37 +43,111 @@ export default function LibraryDetail() {
     api.ai.status().then((s) => setAiEnabled(s.enabled)).catch(() => {});
   }, [load]);
 
+  const applyTasks = useCallback(
+    (tasks: SyncTask[]) => {
+      if (!id) return;
+      for (const t of tasks) {
+        if (t.library_id !== id) continue;
+        if (t.status === "running" || t.status === "pending") {
+          watchedTasks.current.add(t.id);
+        }
+        if (
+          t.status === "failed" &&
+          watchedTasks.current.has(t.id) &&
+          !seenFailedTasks.current.has(t.id)
+        ) {
+          seenFailedTasks.current.add(t.id);
+          setError(t.message || "任务失败");
+        }
+      }
+      const running =
+        tasks.find(
+          (t) =>
+            t.library_id === id && (t.status === "running" || t.status === "pending"),
+        ) || null;
+      setActiveTask((prev) => {
+        if (!running) return null;
+        // Prefer fresher payload when only one event arrives.
+        if (prev && prev.id === running.id && (prev.progress ?? 0) > (running.progress ?? 0)) {
+          return { ...prev, ...running, progress: Math.max(prev.progress, running.progress) };
+        }
+        return running;
+      });
+      if (running?.component_count != null) {
+        setLibrary((prev) =>
+          prev ? { ...prev, component_count: running.component_count ?? prev.component_count } : prev,
+        );
+        setComponentsTotal(running.component_count);
+      }
+      const countChanged =
+        running?.component_count != null && running.component_count !== lastLiveCount.current;
+      if (countChanged) {
+        lastLiveCount.current = running!.component_count!;
+        load();
+      } else if (!running && wasRunning.current) {
+        lastLiveCount.current = null;
+        load();
+      }
+      wasRunning.current = !!running;
+    },
+    [id, load],
+  );
+
   useEffect(() => {
     if (!id) return;
-    let wasRunning = false;
-    const tick = () => {
+    let pollTimer: number | null = null;
+    let stopSse: (() => void) | null = null;
+    let usePoll = false;
+
+    const pollOnce = () => {
       api.tasks
         .list(id)
-        .then((tasks) => {
-          for (const t of tasks) {
-            if (t.status === "running" || t.status === "pending") {
-              watchedTasks.current.add(t.id);
-            }
-          }
-          for (const t of tasks) {
-            if (t.status !== "failed") continue;
-            if (!watchedTasks.current.has(t.id) || seenFailedTasks.current.has(t.id)) continue;
-            seenFailedTasks.current.add(t.id);
-            setError(t.message || "任务失败");
-          }
-          const running =
-            tasks.find((t) => t.status === "running" || t.status === "pending") || null;
-          setActiveTask(running);
-          // Live reload while syncing; one more refresh when the job finishes.
-          if (running || wasRunning) load();
-          wasRunning = !!running;
-        })
+        .then(applyTasks)
         .catch(() => {});
     };
-    tick();
-    const interval = setInterval(tick, 1500);
-    return () => clearInterval(interval);
-  }, [id, load]);
+
+    const startPoll = () => {
+      if (pollTimer != null) return;
+      usePoll = true;
+      pollOnce();
+      pollTimer = window.setInterval(pollOnce, 2000);
+    };
+
+    stopSse = openSse("/tasks/stream", {
+      onOpen: () => {
+        pollOnce();
+      },
+      onEvent: (_ev, data) => {
+        try {
+          const task = JSON.parse(data) as SyncTask;
+          if (task.library_id !== id) return;
+          applyTasks([task]);
+        } catch {
+          /* ignore */
+        }
+      },
+      onError: () => {
+        if (!usePoll) startPoll();
+      },
+    });
+
+    // Snapshot + short safety poll until first SSE event proves the stream works.
+    pollOnce();
+    const safety = window.setTimeout(() => {
+      if (!usePoll) {
+        // Keep a slow heartbeat only while a job might be running without events.
+        pollTimer = window.setInterval(() => {
+          if (wasRunning.current) pollOnce();
+        }, 8000);
+      }
+    }, 3000);
+
+    return () => {
+      window.clearTimeout(safety);
+      stopSse?.();
+      if (pollTimer != null) window.clearInterval(pollTimer);
+    };
+  }, [id, applyTasks]);
 
   useEffect(() => {
     if (error || (library?.status === "error" && library.last_error)) {
@@ -94,12 +171,12 @@ export default function LibraryDetail() {
 
   const sourceType = library?.source_type || "git";
 
-  const handleSync = async () => {
+  const handleSync = async (full = false) => {
     if (!id) return;
     setBusy(true);
     setError("");
     try {
-      await api.libraries.sync(id);
+      await api.libraries.sync(id, { full });
       load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "同步失败");
@@ -230,22 +307,32 @@ export default function LibraryDetail() {
               {cancelling ? "中断中…" : "中断同步"}
             </button>
           ) : (
-            <button
-              className="btn btn-primary"
-              onClick={handleSync}
-              disabled={busy}
-              title={
-                sourceType === "git"
-                  ? "拉取远程仓库并重新索引"
-                  : "重新扫描本地目录并索引"
-              }
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14">
-                <path d="M21 12a9 9 0 1 1-2.6-6.4" />
-                <path d="M21 3v6h-6" />
-              </svg>
-              立即同步
-            </button>
+            <>
+              <button
+                className="btn btn-primary"
+                onClick={() => handleSync(false)}
+                disabled={busy}
+                title={
+                  sourceType === "git"
+                    ? "增量同步（仅变更文件）；首次或无基线时自动全量"
+                    : "重新扫描本地目录并索引"
+                }
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14">
+                  <path d="M21 12a9 9 0 1 1-2.6-6.4" />
+                  <path d="M21 3v6h-6" />
+                </svg>
+                立即同步
+              </button>
+              <button
+                className="btn btn-ghost"
+                onClick={() => handleSync(true)}
+                disabled={busy}
+                title="强制全量：清空后重新索引全部组件"
+              >
+                全量同步
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -266,9 +353,20 @@ export default function LibraryDetail() {
             <path d="M12 16h.01" />
           </svg>
           <span style={{ flex: 1 }}>
-            {activeTask.message || "同步进行中…"}
+            {activeTask.mode === "incremental"
+              ? "增量"
+              : activeTask.mode === "full"
+                ? "全量"
+                : "同步"}
+            {" · "}
+            {activeTask.message || "进行中…"}
+            {typeof activeTask.processed === "number" && typeof activeTask.total === "number"
+              ? ` · ${activeTask.processed}/${activeTask.total}`
+              : ""}
+            {typeof activeTask.component_count === "number"
+              ? ` · 库内 ${activeTask.component_count}`
+              : ""}
             {typeof activeTask.progress === "number" ? ` · ${activeTask.progress}%` : ""}
-            {" · 下方列表会实时显示已入库组件"}
           </span>
           {typeof activeTask.progress === "number" && activeTask.progress > 0 && (
             <div className="progress-bar" style={{ width: 120, marginLeft: 8 }}>

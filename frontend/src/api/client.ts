@@ -109,6 +109,10 @@ export interface SyncTask {
   status: string;
   progress: number;
   message: string;
+  processed?: number | null;
+  total?: number | null;
+  component_count?: number | null;
+  mode?: string | null;
   started_at: string;
   finished_at: string | null;
 }
@@ -202,8 +206,11 @@ export const api = {
       source_type?: "git" | "upload" | "fetch";
     }) => request<Library>("/libraries", { method: "POST", body: JSON.stringify(data) }),
     delete: (id: string) => request<void>(`/libraries/${id}`, { method: "DELETE" }),
-    sync: (id: string) =>
-      request<{ task_id: string }>(`/libraries/${id}/sync`, { method: "POST" }),
+    sync: (id: string, opts?: { full?: boolean }) =>
+      request<{ task_id: string; full?: boolean }>(
+        `/libraries/${id}/sync${opts?.full ? "?full=true" : ""}`,
+        { method: "POST" },
+      ),
     cancel: (id: string) =>
       request<{ cancelled: boolean; tasks_marked: number; component_count: number }>(
         `/libraries/${id}/cancel`,

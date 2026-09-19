@@ -1,8 +1,26 @@
 use regex::Regex;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+/// Compile each distinct pattern once. `Regex` is internally reference-counted,
+/// so cloning a cached value is cheap compared with `Regex::new` per file.
+fn rx(pattern: &str) -> Result<Regex, regex::Error> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(re) = CACHE.lock().unwrap().get(pattern) {
+        return Ok(re.clone());
+    }
+    let compiled = Regex::new(pattern)?;
+    let mut cache = CACHE.lock().unwrap();
+    Ok(cache
+        .entry(pattern.to_string())
+        .or_insert_with(|| compiled.clone())
+        .clone())
+}
 
 use crate::db::{Component, EventDef, PropDef, SlotDef};
 
@@ -51,6 +69,21 @@ fn capture_all(re: &Regex, text: &str) -> Vec<String> {
 
 pub fn is_component_extension(ext: &str) -> bool {
     COMPONENT_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+}
+
+/// Whether a repo-relative path looks like a component file (for git incremental filters).
+pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
+    let path = Path::new(rel);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    if bulk {
+        is_bulk_component_extension(&ext) || is_bulk_named_component(path)
+    } else {
+        is_component_extension(&ext) || is_bulk_named_component(path)
+    }
 }
 
 fn is_bulk_component_extension(ext: &str) -> bool {
@@ -231,7 +264,7 @@ fn looks_like_generic_component(path: &Path, source: &str) -> bool {
         || lower.contains("definecomponent")
         || lower.contains("litelement")
         || lower.contains("createelement")
-        || Regex::new(r"(?m)^export\s+(function|const|class)\s+[A-Z]")
+        || rx(r"(?m)^export\s+(function|const|class)\s+[A-Z]")
             .ok()
             .is_some_and(|re| re.is_match(source))
 }
@@ -297,7 +330,7 @@ fn parse_script_component(source: &str, file_path: &str, framework: &str) -> Par
 
 fn parse_svelte_component(source: &str, file_path: &str) -> ParsedComponent {
     let mut props = Vec::new();
-    if let Ok(re) = Regex::new(r"(?m)^\s*export\s+let\s+(\w+)") {
+    if let Ok(re) = rx(r"(?m)^\s*export\s+let\s+(\w+)") {
         for name in capture_all(&re, source) {
             props.push(PropDef {
                 name,
@@ -309,7 +342,7 @@ fn parse_svelte_component(source: &str, file_path: &str) -> ParsedComponent {
         }
     }
     // Svelte 5: let { foo, bar } = $props()
-    if let Ok(re2) = Regex::new(r"let\s*\{([^}]+)\}\s*=\s*\$props\s*\(") {
+    if let Ok(re2) = rx(r"let\s*\{([^}]+)\}\s*=\s*\$props\s*\(") {
         if let Some(caps) = re2.captures(source) {
             for part in caps[1].split(',') {
                 let name = part
@@ -332,7 +365,7 @@ fn parse_svelte_component(source: &str, file_path: &str) -> ParsedComponent {
         }
     }
     let mut events = Vec::new();
-    if let Ok(re) = Regex::new(r#"\bon:(\w+)"#) {
+    if let Ok(re) = rx(r#"\bon:(\w+)"#) {
         for name in capture_all(&re, source) {
             events.push(EventDef {
                 name,
@@ -358,7 +391,7 @@ fn parse_astro_component(source: &str, file_path: &str) -> ParsedComponent {
         String::new()
     };
     let mut props = extract_tsx_props_hints(&frontmatter);
-    if let Ok(re) = Regex::new(r"interface\s+Props\s*\{([^}]+)\}") {
+    if let Ok(re) = rx(r"interface\s+Props\s*\{([^}]+)\}") {
         if let Some(caps) = re.captures(&frontmatter) {
             props.extend(parse_ts_interface_props(&caps[1]));
         }
@@ -376,7 +409,7 @@ fn parse_astro_component(source: &str, file_path: &str) -> ParsedComponent {
 fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
     let mut props = Vec::new();
     let mut events = Vec::new();
-    if let Ok(re) = Regex::new(r"@Input\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
+    if let Ok(re) = rx(r"@Input\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
         for name in capture_all(&re, source) {
             props.push(PropDef {
                 name,
@@ -387,7 +420,7 @@ fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
             });
         }
     }
-    if let Ok(re) = Regex::new(r#"@Input\s*\(\s*['"](\w+)['"]"#) {
+    if let Ok(re) = rx(r#"@Input\s*\(\s*['"](\w+)['"]"#) {
         for name in capture_all(&re, source) {
             props.push(PropDef {
                 name,
@@ -398,7 +431,7 @@ fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
             });
         }
     }
-    if let Ok(re) = Regex::new(r"@Output\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
+    if let Ok(re) = rx(r"@Output\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
         for name in capture_all(&re, source) {
             events.push(EventDef {
                 name,
@@ -407,7 +440,7 @@ fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
             });
         }
     }
-    let name = if let Ok(re) = Regex::new(r"export\s+class\s+(\w+)") {
+    let name = if let Ok(re) = rx(r"export\s+class\s+(\w+)") {
         re.captures(source)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| extract_component_name(source, file_path))
@@ -435,10 +468,10 @@ fn parse_miniprogram_component(
         .map(|(_, b)| b.as_str())
         .unwrap_or("");
     let mut props = Vec::new();
-    if let Ok(re) = Regex::new(r"(?s)properties\s*:\s*\{(.*)\}") {
+    if let Ok(re) = rx(r"(?s)properties\s*:\s*\{(.*)\}") {
         if let Some(caps) = re.captures(js) {
             let block = &caps[1];
-            if let Ok(re2) = Regex::new(r"(?m)^\s*(\w+)\s*:") {
+            if let Ok(re2) = rx(r"(?m)^\s*(\w+)\s*:") {
                 for name in capture_all(&re2, block) {
                     if !matches!(name.as_str(), "type" | "value" | "observer" | "optionalTypes") {
                         props.push(PropDef {
@@ -464,7 +497,7 @@ fn parse_miniprogram_component(
 }
 
 fn parse_flutter_component(source: &str, file_path: &str) -> ParsedComponent {
-    let name = if let Ok(re) = Regex::new(r"class\s+(\w+)\s+extends\s+StatelessWidget|class\s+(\w+)\s+extends\s+StatefulWidget|class\s+(\w+)\s+extends\s+Widget") {
+    let name = if let Ok(re) = rx(r"class\s+(\w+)\s+extends\s+StatelessWidget|class\s+(\w+)\s+extends\s+StatefulWidget|class\s+(\w+)\s+extends\s+Widget") {
         re.captures(source)
             .and_then(|c| c.get(1).or(c.get(2)).or(c.get(3)).map(|m| m.as_str().to_string()))
             .unwrap_or_else(|| extract_component_name(source, file_path))
@@ -472,7 +505,7 @@ fn parse_flutter_component(source: &str, file_path: &str) -> ParsedComponent {
         extract_component_name(source, file_path)
     };
     let mut props = Vec::new();
-    if let Ok(re) = Regex::new(r"(?m)^\s*final\s+[\w<>,\s\?]+\s+(\w+)\s*;") {
+    if let Ok(re) = rx(r"(?m)^\s*final\s+[\w<>,\s\?]+\s+(\w+)\s*;") {
         for n in capture_all(&re, source) {
             if n != "key" {
                 props.push(PropDef {
@@ -497,7 +530,7 @@ fn parse_flutter_component(source: &str, file_path: &str) -> ParsedComponent {
 
 fn parse_lit_or_wc_component(source: &str, file_path: &str, framework: &str) -> ParsedComponent {
     let mut props = Vec::new();
-    if let Ok(re) = Regex::new(r"@property\s*(?:\([^)]*\))?\s*(?:accessor\s+)?(\w+)") {
+    if let Ok(re) = rx(r"@property\s*(?:\([^)]*\))?\s*(?:accessor\s+)?(\w+)") {
         for name in capture_all(&re, source) {
             props.push(PropDef {
                 name,
@@ -508,10 +541,10 @@ fn parse_lit_or_wc_component(source: &str, file_path: &str, framework: &str) -> 
             });
         }
     }
-    if let Ok(re) = Regex::new(r#"static\s+(?:get\s+)?properties\s*\(\s*\)\s*\{|static\s+properties\s*=\s*\{"#) {
+    if let Ok(re) = rx(r#"static\s+(?:get\s+)?properties\s*\(\s*\)\s*\{|static\s+properties\s*=\s*\{"#) {
         if re.is_match(source) {
             if let Some(block) = extract_balanced_block(source, "properties", "}") {
-                if let Ok(re2) = Regex::new(r"(?m)^\s*(\w+)\s*:") {
+                if let Ok(re2) = rx(r"(?m)^\s*(\w+)\s*:") {
                     for name in capture_all(&re2, &block) {
                         props.push(PropDef {
                             name,
@@ -525,11 +558,11 @@ fn parse_lit_or_wc_component(source: &str, file_path: &str, framework: &str) -> 
             }
         }
     }
-    let name = if let Ok(re) = Regex::new(r#"customElements\.define\(\s*['"]([^'"]+)['"]"#) {
+    let name = if let Ok(re) = rx(r#"customElements\.define\(\s*['"]([^'"]+)['"]"#) {
         re.captures(source)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| extract_component_name(source, file_path))
-    } else if let Ok(re) = Regex::new(r"export\s+class\s+(\w+)") {
+    } else if let Ok(re) = rx(r"export\s+class\s+(\w+)") {
         re.captures(source)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| extract_component_name(source, file_path))
@@ -548,7 +581,7 @@ fn parse_lit_or_wc_component(source: &str, file_path: &str, framework: &str) -> 
 
 fn extract_tsx_props_hints(source: &str) -> Vec<PropDef> {
     let mut props = Vec::new();
-    if let Ok(re) = Regex::new(r"(?:interface|type)\s+\w*Props\w*\s*(?:=\s*)?\{([^}]+)\}") {
+    if let Ok(re) = rx(r"(?:interface|type)\s+\w*Props\w*\s*(?:=\s*)?\{([^}]+)\}") {
         for caps in re.captures_iter(source) {
             props.extend(parse_ts_interface_props(&caps[1]));
         }
@@ -696,7 +729,7 @@ fn parse_vue_component(source: &str, file_path: &str, framework: &str) -> Parsed
 }
 
 fn extract_script(source: &str) -> String {
-    Regex::new(r"(?s)<script[^>]*>(.*)</script>")
+    rx(r"(?s)<script[^>]*>(.*)</script>")
         .ok()
         .and_then(|re| re.captures(source))
         .map(|c| c[1].to_string())
@@ -704,19 +737,19 @@ fn extract_script(source: &str) -> String {
 }
 
 fn extract_component_name(script: &str, file_path: &str) -> String {
-    if let Some(caps) = Regex::new(r#"name\s*:\s*['"]([^'"]+)['"]"#)
+    if let Some(caps) = rx(r#"name\s*:\s*['"]([^'"]+)['"]"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
         return caps[1].to_string();
     }
-    if let Some(caps) = Regex::new(r#"defineOptions\s*\(\s*\{\s*name\s*:\s*['"]([^'"]+)['"]"#)
+    if let Some(caps) = rx(r#"defineOptions\s*\(\s*\{\s*name\s*:\s*['"]([^'"]+)['"]"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
         return caps[1].to_string();
     }
-    if let Some(caps) = Regex::new(r"export\s+class\s+(\w+)")
+    if let Some(caps) = rx(r"export\s+class\s+(\w+)")
         .ok()
         .and_then(|re| re.captures(script))
     {
@@ -738,26 +771,26 @@ fn clean_component_stem(file_path: &str) -> String {
 }
 
 fn extract_description(source: &str, script: &str) -> Option<String> {
-    if let Some(caps) = Regex::new(r#"@description\s+(.+)"#)
+    if let Some(caps) = rx(r#"@description\s+(.+)"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
         return Some(caps[1].trim().to_string());
     }
-    if let Some(caps) = Regex::new(r#"@component\s+(.+)"#)
+    if let Some(caps) = rx(r#"@component\s+(.+)"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
         return Some(caps[1].trim().to_string());
     }
-    if let Some(caps) = Regex::new(r#"<!--\s*@component\s+(.+?)\s*-->"#)
+    if let Some(caps) = rx(r#"<!--\s*@component\s+(.+?)\s*-->"#)
         .ok()
         .and_then(|re| re.captures(source))
     {
         return Some(caps[1].trim().to_string());
     }
     // First line of block comment in script
-    if let Some(caps) = Regex::new(r"(?s)/\*\*\s*\n\s*\*\s*(.+?)\n")
+    if let Some(caps) = rx(r"(?s)/\*\*\s*\n\s*\*\s*(.+?)\n")
         .ok()
         .and_then(|re| re.captures(script))
     {
@@ -773,7 +806,7 @@ fn extract_props(script: &str) -> Vec<PropDef> {
     let mut props = Vec::new();
 
     // defineModel(name, options?) — Vue 3.4+
-    if let Ok(re) = Regex::new(r#"defineModel\s*(?:<[^>]+>)?\s*\(\s*['"](\w+)['"]"#) {
+    if let Ok(re) = rx(r#"defineModel\s*(?:<[^>]+>)?\s*\(\s*['"](\w+)['"]"#) {
         for name in capture_all(&re, script) {
             props.push(PropDef {
                 name,
@@ -807,7 +840,7 @@ fn extract_props(script: &str) -> Vec<PropDef> {
     }
 
     // PropType<{ ... }> style in Options API
-    if let Ok(re) = Regex::new(r"(\w+)\s*:\s*\{\s*type\s*:\s*([^,}]+)") {
+    if let Ok(re) = rx(r"(\w+)\s*:\s*\{\s*type\s*:\s*([^,}]+)") {
         for cap in re.captures_iter(script) {
             props.push(PropDef {
                 name: cap[1].to_string(),
@@ -827,7 +860,7 @@ fn merge_with_defaults(script: &str, mut props: Vec<PropDef>) -> Vec<PropDef> {
         .or_else(|| extract_balanced_block(script, "withDefaults( defineProps", ")"));
 
     if let Some(block) = defaults_block {
-        if let Ok(re) = Regex::new(r"(\w+)\s*:\s*([^,\n}]+)") {
+        if let Ok(re) = rx(r"(\w+)\s*:\s*([^,\n}]+)") {
             for cap in re.captures_iter(&block) {
                 let name = cap[1].to_string();
                 let default_val = cap[2].trim().trim_end_matches(',').to_string();
@@ -842,7 +875,7 @@ fn merge_with_defaults(script: &str, mut props: Vec<PropDef>) -> Vec<PropDef> {
 }
 
 fn apply_jsdoc_props(script: &str, mut props: Vec<PropDef>) -> Vec<PropDef> {
-    if let Ok(re) = Regex::new(r"@param\s+\{([^}]+)\}\s+(?:\[)?(\w+)(?:\])?\s+(-?\s*.+)") {
+    if let Ok(re) = rx(r"@param\s+\{([^}]+)\}\s+(?:\[)?(\w+)(?:\])?\s+(-?\s*.+)") {
         for cap in re.captures_iter(script) {
             let name = cap[2].to_string();
             let desc = cap[3].trim().to_string();
@@ -867,7 +900,7 @@ fn apply_jsdoc_props(script: &str, mut props: Vec<PropDef>) -> Vec<PropDef> {
 }
 
 fn apply_jsdoc_events(script: &str, mut events: Vec<EventDef>) -> Vec<EventDef> {
-    if let Ok(re) = Regex::new(r"@emits?\s+(\w+)\s+(-?\s*.+)") {
+    if let Ok(re) = rx(r"@emits?\s+(\w+)\s+(-?\s*.+)") {
         for cap in re.captures_iter(script) {
             let name = cap[1].to_string();
             let desc = cap[2].trim().to_string();
@@ -895,24 +928,24 @@ fn extract_events(script: &str) -> Vec<EventDef> {
     };
 
     if let Some(block) = extract_balanced_block(script, "defineEmits<", ">") {
-        if let Ok(re) = Regex::new(r#"\(\s*e\s*:\s*['"]([^'"]+)['"]"#) {
+        if let Ok(re) = rx(r#"\(\s*e\s*:\s*['"]([^'"]+)['"]"#) {
             events.extend(capture_all(&re, &block).into_iter().map(emit_event));
         }
-        if let Ok(re) = Regex::new(&format!(r#"{QUOTED}\s*:"#)) {
+        if let Ok(re) = rx(&format!(r#"{QUOTED}\s*:"#)) {
             events.extend(capture_all(&re, &block).into_iter().map(emit_event));
         }
     } else if let Some(block) = extract_balanced_block(script, "defineEmits([", "])") {
-        if let Ok(re) = Regex::new(QUOTED) {
+        if let Ok(re) = rx(QUOTED) {
             events.extend(capture_all(&re, &block).into_iter().map(emit_event));
         }
     } else if let Some(block) = extract_balanced_block(script, "defineEmits({", "})") {
-        if let Ok(re) = Regex::new(QUOTED) {
+        if let Ok(re) = rx(QUOTED) {
             events.extend(capture_all(&re, &block).into_iter().map(emit_event));
         }
     }
 
     if let Some(block) = extract_emits_option(script) {
-        if let Ok(re) = Regex::new(QUOTED) {
+        if let Ok(re) = rx(QUOTED) {
             events.extend(capture_all(&re, &block).into_iter().map(emit_event));
         }
     }
@@ -927,7 +960,7 @@ fn extract_slots(source: &str) -> Vec<SlotDef> {
     }];
 
     if let Some(template) = extract_template(source) {
-        if let Ok(re) = Regex::new(r#"<slot\s+name\s*=\s*['"]([^'"]+)['"]"#) {
+        if let Ok(re) = rx(r#"<slot\s+name\s*=\s*['"]([^'"]+)['"]"#) {
             for name in capture_all(&re, &template) {
                 slots.push(SlotDef {
                     name,
@@ -935,7 +968,7 @@ fn extract_slots(source: &str) -> Vec<SlotDef> {
                 });
             }
         }
-        if let Ok(re) = Regex::new(r#"#(\w+)\s*=\s*"#) {
+        if let Ok(re) = rx(r#"#(\w+)\s*=\s*"#) {
             for name in capture_all(&re, &template) {
                 if name != "default" {
                     slots.push(SlotDef {
@@ -946,7 +979,7 @@ fn extract_slots(source: &str) -> Vec<SlotDef> {
             }
         }
         // slot props: #header="{ title }"
-        if let Ok(re) = Regex::new(r#"#(\w+)\s*=\s*\{([^}]+)\}"#) {
+        if let Ok(re) = rx(r#"#(\w+)\s*=\s*\{([^}]+)\}"#) {
             for cap in re.captures_iter(&template) {
                 let name = cap[1].to_string();
                 let props_desc = cap[2].trim().to_string();
@@ -966,7 +999,7 @@ fn extract_slots(source: &str) -> Vec<SlotDef> {
 }
 
 fn extract_template(source: &str) -> Option<String> {
-    Regex::new(r"(?s)<template[^>]*>(.*)</template>")
+    rx(r"(?s)<template[^>]*>(.*)</template>")
         .ok()?
         .captures(source)
         .map(|c| c[1].to_string())
@@ -981,14 +1014,14 @@ fn extract_balanced_block(source: &str, start: &str, end: &str) -> Option<String
 }
 
 fn extract_props_option(source: &str) -> Option<String> {
-    Regex::new(r"(?s)props\s*:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}")
+    rx(r"(?s)props\s*:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}")
         .ok()?
         .captures(source)
         .map(|c| c[1].to_string())
 }
 
 fn extract_emits_option(source: &str) -> Option<String> {
-    Regex::new(r"(?s)emits\s*:\s*\[([^\]]*)\]")
+    rx(r"(?s)emits\s*:\s*\[([^\]]*)\]")
         .ok()?
         .captures(source)
         .map(|c| c[1].to_string())
@@ -1001,7 +1034,7 @@ fn parse_ts_interface_props(block: &str) -> Vec<PropDef> {
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
-        if let Some(caps) = Regex::new(r"(\w+)\??\s*:\s*([^;]+)")
+        if let Some(caps) = rx(r"(\w+)\??\s*:\s*([^;]+)")
             .ok()
             .and_then(|re| re.captures(line))
         {
@@ -1020,7 +1053,7 @@ fn parse_ts_interface_props(block: &str) -> Vec<PropDef> {
 fn parse_object_props_detailed(block: &str) -> Vec<PropDef> {
     let mut props = Vec::new();
     // name: { type: X, default: Y, required: true }
-    if let Ok(re) = Regex::new(
+    if let Ok(re) = rx(
         r"(?s)(\w+)\s*:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}",
     ) {
         for cap in re.captures_iter(block) {
@@ -1029,11 +1062,11 @@ fn parse_object_props_detailed(block: &str) -> Vec<PropDef> {
                 continue;
             }
             let inner = &cap[2];
-            let prop_type = Regex::new(r"type\s*:\s*([^,\}]+)")
+            let prop_type = rx(r"type\s*:\s*([^,\}]+)")
                 .ok()
                 .and_then(|r| r.captures(inner))
                 .map(|c| c[1].trim().to_string());
-            let default = Regex::new(r"default\s*:\s*([^,\}]+)")
+            let default = rx(r"default\s*:\s*([^,\}]+)")
                 .ok()
                 .and_then(|r| r.captures(inner))
                 .map(|c| c[1].trim().to_string());
@@ -1048,7 +1081,7 @@ fn parse_object_props_detailed(block: &str) -> Vec<PropDef> {
         }
     }
     // shorthand: name: String
-    if let Ok(re) = Regex::new(r"(\w+)\s*:\s*(String|Number|Boolean|Array|Object|Function)") {
+    if let Ok(re) = rx(r"(\w+)\s*:\s*(String|Number|Boolean|Array|Object|Function)") {
         for cap in re.captures_iter(block) {
             let name = cap[1].to_string();
             if props.iter().any(|p| p.name == name) {
@@ -1067,7 +1100,7 @@ fn parse_object_props_detailed(block: &str) -> Vec<PropDef> {
 }
 
 fn parse_array_props(block: &str) -> Vec<PropDef> {
-    Regex::new(QUOTED)
+    rx(QUOTED)
         .ok()
         .map(|re| {
             capture_all(&re, block)

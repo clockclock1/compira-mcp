@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +44,55 @@ fn publish_progress_count(db: &Database, library_id: &str) -> anyhow::Result<i64
     Ok(count)
 }
 
+struct ProgressThrottle {
+    last: Instant,
+    min_interval: Duration,
+}
+
+impl ProgressThrottle {
+    fn new() -> Self {
+        Self {
+            last: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            min_interval: Duration::from_millis(750),
+        }
+    }
+
+    fn should_emit(&mut self) -> bool {
+        if self.last.elapsed() >= self.min_interval {
+            self.last = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn report_progress(
+    db: &Database,
+    task_id: &str,
+    progress: i32,
+    message: &str,
+    status: Option<&str>,
+    processed: Option<i32>,
+    total: Option<i32>,
+    component_count: Option<i64>,
+    mode: Option<&str>,
+) -> anyhow::Result<()> {
+    db.update_sync_task_full(
+        task_id,
+        progress,
+        message,
+        status,
+        processed,
+        total,
+        component_count,
+        mode,
+    )?;
+    Ok(())
+}
+
 pub async fn sync_library(
     db: &Database,
     config: &Config,
@@ -52,11 +102,27 @@ pub async fn sync_library(
     branch: &str,
     local_path: &Path,
     library_name: &str,
+    force_full: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<usize> {
     ensure_not_cancelled(cancel)?;
     db.update_library_status(library_id, "syncing", None)?;
-    db.update_sync_task(task_id, 5, "Cloning/pulling repository...", None)?;
+    let _ = report_progress(
+        db,
+        task_id,
+        5,
+        "Cloning/pulling repository...",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let baseline = db
+        .get_library(library_id)?
+        .and_then(|l| l.synced_commit)
+        .filter(|s| !s.is_empty());
 
     let repo_url = repo_url.to_string();
     let branch = branch.to_string();
@@ -65,21 +131,181 @@ pub async fn sync_library(
         .await??;
     ensure_not_cancelled(cancel)?;
 
-    db.update_sync_task(task_id, 25, "Repository synced, scanning files...", None)?;
-    db.clear_library_components(library_id)?;
-    let _ = publish_progress_count(db, library_id);
+    let head = {
+        let p = local_path.to_path_buf();
+        tokio::task::spawn_blocking(move || git::head_commit(&p)).await??
+    };
 
-    ingest_directory_chunked(
+    let do_full = force_full || baseline.is_none();
+    let mode = if do_full { "full" } else { "incremental" };
+
+    if do_full {
+        let _ = report_progress(
+            db,
+            task_id,
+            25,
+            "Full scan: clearing index and re-indexing...",
+            None,
+            None,
+            None,
+            None,
+            Some(mode),
+        );
+        db.clear_library_components(library_id)?;
+        let _ = publish_progress_count(db, library_id);
+        let n = ingest_directory_chunked(
+            db,
+            config,
+            task_id,
+            library_id,
+            local_path,
+            library_name,
+            true,
+            Some(mode),
+            cancel,
+        )
+        .await?;
+        db.set_library_synced_commit(library_id, Some(&head))?;
+        return Ok(n);
+    }
+
+    let from = baseline.expect("baseline checked");
+    let changed: Vec<String>;
+    let deleted: Vec<String>;
+    match {
+        let p = local_path.to_path_buf();
+        let from_c = from.clone();
+        tokio::task::spawn_blocking(move || git::changed_paths_since(&p, &from_c)).await?
+    } {
+        Ok((c, d)) => {
+            changed = c;
+            deleted = d;
+        }
+        Err(e) => {
+            tracing::warn!("incremental diff failed ({e}); falling back to full ingest");
+            let _ = report_progress(
+                db,
+                task_id,
+                25,
+                &format!("Incremental baseline invalid, full re-index... ({e})"),
+                None,
+                None,
+                None,
+                None,
+                Some("full"),
+            );
+            db.clear_library_components(library_id)?;
+            let _ = publish_progress_count(db, library_id);
+            let n = ingest_directory_chunked(
+                db,
+                config,
+                task_id,
+                library_id,
+                local_path,
+                library_name,
+                true,
+                Some("full"),
+                cancel,
+            )
+            .await?;
+            db.set_library_synced_commit(library_id, Some(&head))?;
+            return Ok(n);
+        }
+    }
+
+    let changed: Vec<String> = changed
+        .into_iter()
+        .filter(|p| parser::is_component_rel_path(p, true))
+        .collect();
+    let deleted: Vec<String> = deleted
+        .into_iter()
+        .filter(|p| parser::is_component_rel_path(p, true))
+        .collect();
+
+    if changed.is_empty() && deleted.is_empty() {
+        let count = db.count_library_components(library_id)?;
+        db.update_library_status(library_id, "ready", Some(count))?;
+        db.set_library_synced_commit(library_id, Some(&head))?;
+        let _ = report_progress(
+            db,
+            task_id,
+            100,
+            &format!("Already up to date at {head:.8} ({count} components)"),
+            Some("completed"),
+            Some(0),
+            Some(0),
+            Some(count),
+            Some(mode),
+        );
+        return Ok(0);
+    }
+
+    let _ = report_progress(
         db,
-        config,
         task_id,
-        library_id,
-        local_path,
-        library_name,
-        true,
-        cancel,
-    )
-    .await
+        30,
+        &format!(
+            "Incremental: {} changed, {} deleted since {:.8}",
+            changed.len(),
+            deleted.len(),
+            from
+        ),
+        None,
+        Some(0),
+        Some(changed.len() as i32),
+        None,
+        Some(mode),
+    );
+
+    if !deleted.is_empty() {
+        let _ = db.delete_components_by_paths(library_id, &deleted)?;
+    }
+
+    let n = if changed.is_empty() {
+        0
+    } else {
+        ingest_path_list(
+            db,
+            config,
+            task_id,
+            library_id,
+            local_path,
+            library_name,
+            &changed,
+            Some(mode),
+            40,
+            95,
+            cancel,
+        )
+        .await?
+    };
+
+    let count = db.count_library_components(library_id)?;
+    db.update_library_status(library_id, "ready", Some(count))?;
+    db.set_library_synced_commit(library_id, Some(&head))?;
+    let _ = report_progress(
+        db,
+        task_id,
+        100,
+        &format!(
+            "Incremental done: {n} reindexed, {} removed, library has {count}",
+            deleted.len()
+        ),
+        Some("completed"),
+        Some(n as i32),
+        Some(changed.len() as i32),
+        Some(count),
+        Some(mode),
+    );
+    db.log(
+        "info",
+        &format!(
+            "Library '{library_name}' incremental sync: {n} upserted, {} deleted (total {count})",
+            deleted.len()
+        ),
+        Some(library_id),
+    )?;
+    Ok(n)
 }
 
 /// Sync Git remote, or re-index local upload/fetch directories so users can refresh anytime.
@@ -93,6 +319,7 @@ pub async fn sync_or_reindex(
     branch: &str,
     local_path: &Path,
     library_name: &str,
+    force_full: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<usize> {
     if source_type == "git" || source_type.is_empty() {
@@ -105,39 +332,105 @@ pub async fn sync_or_reindex(
             branch,
             local_path,
             library_name,
+            force_full,
             cancel,
         )
         .await;
     }
 
-    // upload / fetch: re-scan local tree
+    // upload / fetch: re-scan local tree (soft: no wipe; delete orphans)
     if !local_path.exists() {
         anyhow::bail!("本地目录不存在，请先上传或 AI 拉取组件");
     }
 
     ensure_not_cancelled(cancel)?;
     db.update_library_status(library_id, "syncing", None)?;
-    db.update_sync_task(
+    let mode = if force_full { "full" } else { "incremental" };
+    let _ = report_progress(
+        db,
         task_id,
         10,
-        "Re-indexing local component files...",
+        if force_full {
+            "Full re-index of local component files..."
+        } else {
+            "Re-indexing local component files..."
+        },
         None,
-    )?;
-    db.clear_library_components(library_id)?;
-    let _ = publish_progress_count(db, library_id);
+        None,
+        None,
+        None,
+        Some(mode),
+    );
 
     let bulk = source_type != "upload";
-    ingest_directory_chunked(
+    if force_full {
+        db.clear_library_components(library_id)?;
+        let _ = publish_progress_count(db, library_id);
+        return ingest_directory_chunked(
+            db,
+            config,
+            task_id,
+            library_id,
+            local_path,
+            library_name,
+            bulk,
+            Some(mode),
+            cancel,
+        )
+        .await;
+    }
+
+    // Soft reindex: upsert all current paths, drop orphans.
+    let root = local_path.to_path_buf();
+    let paths = tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk))
+        .await?;
+    ensure_not_cancelled(cancel)?;
+    if paths.is_empty() {
+        anyhow::bail!(
+            "未找到可解析的组件文件（.vue/.uvue/.tsx/.jsx/.svelte/.astro/.dart/.wxml 或 *.component.ts）"
+        );
+    }
+
+    let existing = db.list_component_paths(library_id)?;
+    let path_set: std::collections::HashSet<&str> =
+        paths.iter().map(|s| s.as_str()).collect();
+    let orphans: Vec<String> = existing
+        .into_iter()
+        .filter(|p| !path_set.contains(p.as_str()))
+        .collect();
+    if !orphans.is_empty() {
+        let _ = db.delete_components_by_paths(library_id, &orphans)?;
+    }
+
+    let n = ingest_path_list(
         db,
         config,
         task_id,
         library_id,
         local_path,
         library_name,
-        bulk,
+        &paths,
+        Some(mode),
+        40,
+        95,
         cancel,
     )
-    .await
+    .await?;
+
+    let count = db.count_library_components(library_id)?;
+    db.update_library_status(library_id, "ready", Some(count))?;
+    let _ = report_progress(
+        db,
+        task_id,
+        100,
+        &format!("Re-index completed: {n} processed, library has {count}"),
+        Some("completed"),
+        Some(n as i32),
+        Some(paths.len() as i32),
+        Some(count),
+        Some(mode),
+    );
+    Ok(n)
 }
 
 /// Incrementally ingest specific relative files (upload / fetch). Local parse only — no per-file AI enrich.
@@ -550,9 +843,93 @@ async fn ingest_whole_repo(
         local_path,
         &display_name,
         true,
+        Some("full"),
         cancel,
     )
     .await
+}
+
+/// Parse + upsert a known path list (does not mark task completed).
+async fn ingest_path_list(
+    db: &Database,
+    config: &Config,
+    task_id: &str,
+    library_id: &str,
+    local_path: &Path,
+    library_name: &str,
+    paths: &[String],
+    mode: Option<&str>,
+    progress_start: i32,
+    progress_end: i32,
+    cancel: &CancellationToken,
+) -> anyhow::Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let total = paths.len();
+    let sync = resolve_sync(db, config);
+    let batch_size = sync.ingest_batch_size;
+    let parse_conc = sync.parse_concurrency;
+    let span = (progress_end - progress_start).max(1);
+
+    let _ = report_progress(
+        db,
+        task_id,
+        progress_start,
+        &format!(
+            "Indexing {total} components (batch {batch_size}, parse threads {})...",
+            if parse_conc == 0 {
+                "auto".into()
+            } else {
+                parse_conc.to_string()
+            }
+        ),
+        None,
+        Some(0),
+        Some(total as i32),
+        None,
+        mode,
+    );
+
+    let mut throttle = ProgressThrottle::new();
+    let mut processed = 0usize;
+    let mut live_count = db.count_library_components(library_id).unwrap_or(0);
+
+    for chunk in paths.chunks(batch_size) {
+        ensure_not_cancelled(cancel)?;
+        let library_id_owned = library_id.to_string();
+        let root = local_path.to_path_buf();
+        let chunk_owned = chunk.to_vec();
+        let parsed = tokio::task::spawn_blocking(move || {
+            parser::parse_paths_parallel(&library_id_owned, &root, &chunk_owned, parse_conc)
+        })
+        .await?;
+
+        let n = parsed.len();
+        db.upsert_components_batch(library_name, &parsed)?;
+        processed += n;
+
+        let force = processed >= total || throttle.should_emit();
+        if force {
+            live_count = publish_progress_count(db, library_id).unwrap_or(live_count);
+            let progress =
+                progress_start + ((processed as i32 * span) / total.max(1) as i32);
+            let _ = report_progress(
+                db,
+                task_id,
+                progress.min(progress_end),
+                &format!("Indexed {processed}/{total} components (live {live_count})"),
+                None,
+                Some(processed as i32),
+                Some(total as i32),
+                Some(live_count),
+                mode,
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+
+    Ok(processed)
 }
 
 /// Stream: collect paths → parse/write in batches (bounded memory).
@@ -564,10 +941,21 @@ async fn ingest_directory_chunked(
     local_path: &Path,
     library_name: &str,
     bulk: bool,
+    mode: Option<&str>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<usize> {
     ensure_not_cancelled(cancel)?;
-    db.update_sync_task(task_id, 40, "Collecting component file paths...", None)?;
+    let _ = report_progress(
+        db,
+        task_id,
+        40,
+        "Collecting component file paths...",
+        None,
+        None,
+        None,
+        None,
+        mode,
+    );
     let root = local_path.to_path_buf();
     let paths = tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk))
         .await?;
@@ -579,61 +967,35 @@ async fn ingest_directory_chunked(
         );
     }
 
-    let total = paths.len();
-    let sync = resolve_sync(db, config);
-    let batch_size = sync.ingest_batch_size;
-    let parse_conc = sync.parse_concurrency;
-    db.update_sync_task(
+    let processed = ingest_path_list(
+        db,
+        config,
         task_id,
+        library_id,
+        local_path,
+        library_name,
+        &paths,
+        mode,
         45,
-        &format!(
-            "Indexing {total} components (batch {batch_size}, parse threads {})...",
-            if parse_conc == 0 {
-                "auto".into()
-            } else {
-                parse_conc.to_string()
-            }
-        ),
-        None,
-    )?;
-
-    let mut processed = 0usize;
-    for (chunk_idx, chunk) in paths.chunks(batch_size).enumerate() {
-        ensure_not_cancelled(cancel)?;
-        let library_id_owned = library_id.to_string();
-        let root = local_path.to_path_buf();
-        let chunk_owned = chunk.to_vec();
-        let parsed = tokio::task::spawn_blocking(move || {
-            parser::parse_paths_parallel(&library_id_owned, &root, &chunk_owned, parse_conc)
-        })
-        .await?;
-
-        let batch = parsed;
-        let n = batch.len();
-        db.upsert_components_batch(library_name, &batch)?;
-        processed += n;
-        let live_count = publish_progress_count(db, library_id).unwrap_or(processed as i64);
-
-        let progress = 45 + ((processed * 50) / total.max(1)) as i32;
-        db.update_sync_task(
-            task_id,
-            progress.min(95),
-            &format!("Indexed {processed}/{total} components (live {live_count})"),
-            None,
-        )?;
-        tokio::task::yield_now().await;
-        let _ = chunk_idx;
-    }
+        95,
+        cancel,
+    )
+    .await?;
 
     ensure_not_cancelled(cancel)?;
     let count = db.count_library_components(library_id)?;
     db.update_library_status(library_id, "ready", Some(count))?;
-    db.update_sync_task(
+    let _ = report_progress(
+        db,
         task_id,
         100,
         &format!("Ingest completed: {processed} components processed, library has {count}"),
         Some("completed"),
-    )?;
+        Some(processed as i32),
+        Some(paths.len() as i32),
+        Some(count),
+        mode,
+    );
     db.log(
         "info",
         &format!("Library '{library_name}' ingested {processed} components (total {count})"),
@@ -653,38 +1015,58 @@ async fn store_parsed_batched(
     cancel: &CancellationToken,
 ) -> anyhow::Result<usize> {
     let total = parsed.len();
-    db.update_sync_task(
+    let _ = report_progress(
+        db,
         task_id,
         50,
         &format!("Found {total} components, indexing..."),
         None,
-    )?;
+        Some(0),
+        Some(total as i32),
+        None,
+        None,
+    );
 
+    let mut throttle = ProgressThrottle::new();
     let mut processed = 0usize;
+    let mut live_count = db.count_library_components(library_id).unwrap_or(0);
+
     for chunk in parsed.chunks(batch_size) {
         ensure_not_cancelled(cancel)?;
         db.upsert_components_batch(library_name, chunk)?;
         processed += chunk.len();
-        let live_count = publish_progress_count(db, library_id).unwrap_or(processed as i64);
-        let progress = 80 + ((processed * 15) / total.max(1)) as i32;
-        db.update_sync_task(
-            task_id,
-            progress.min(95),
-            &format!("Indexed {processed}/{total} components (live {live_count})"),
-            None,
-        )?;
+        if processed >= total || throttle.should_emit() {
+            live_count = publish_progress_count(db, library_id).unwrap_or(live_count);
+            let progress = 80 + ((processed * 15) / total.max(1)) as i32;
+            let _ = report_progress(
+                db,
+                task_id,
+                progress.min(95),
+                &format!("Indexed {processed}/{total} components (live {live_count})"),
+                None,
+                Some(processed as i32),
+                Some(total as i32),
+                Some(live_count),
+                None,
+            );
+        }
         tokio::task::yield_now().await;
     }
 
     ensure_not_cancelled(cancel)?;
     let count = db.count_library_components(library_id)?;
     db.update_library_status(library_id, "ready", Some(count))?;
-    db.update_sync_task(
+    let _ = report_progress(
+        db,
         task_id,
         100,
         &format!("Ingest completed: {total} components processed, library has {count}"),
         Some("completed"),
-    )?;
+        Some(total as i32),
+        Some(total as i32),
+        Some(count),
+        None,
+    );
     db.log(
         "info",
         &format!("Library '{library_name}' ingested {total} components (total {count})"),

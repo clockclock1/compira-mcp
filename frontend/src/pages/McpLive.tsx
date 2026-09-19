@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
+import { openSse } from "../lib/sse";
 
 export type McpCallEvent = {
   id: string;
@@ -37,7 +38,7 @@ function statusChip(ev: McpCallEvent) {
 }
 
 /**
- * Live MCP tool-call monitor (polls every second).
+ * Live MCP tool-call monitor (SSE with poll fallback).
  */
 export default function McpLive() {
   const { isAdmin } = useAuth();
@@ -61,9 +62,56 @@ export default function McpLive() {
 
   useEffect(() => {
     load();
-    const t = window.setInterval(load, 1000);
-    return () => window.clearInterval(t);
   }, [load]);
+
+  useEffect(() => {
+    if (paused) return;
+    let pollTimer: number | null = null;
+    let usePoll = false;
+
+    const startPoll = () => {
+      if (pollTimer != null) return;
+      usePoll = true;
+      load();
+      pollTimer = window.setInterval(load, 2000);
+    };
+
+    const stopSse = openSse("/mcp/activity/stream", {
+      onOpen: () => load(),
+      onEvent: (_ev, data) => {
+        try {
+          const item = JSON.parse(data) as McpCallEvent;
+          setEvents((prev) => {
+            const idx = prev.findIndex((e) => e.id === item.id);
+            if (idx >= 0) {
+              const next = prev.slice();
+              next[idx] = item;
+              return next;
+            }
+            return [item, ...prev].slice(0, 300);
+          });
+          setError("");
+        } catch {
+          /* ignore */
+        }
+      },
+      onError: () => {
+        if (!usePoll) startPoll();
+      },
+    });
+
+    const safety = window.setTimeout(() => {
+      if (!usePoll) {
+        pollTimer = window.setInterval(load, 10000);
+      }
+    }, 4000);
+
+    return () => {
+      window.clearTimeout(safety);
+      stopSse();
+      if (pollTimer != null) window.clearInterval(pollTimer);
+    };
+  }, [paused, load]);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();

@@ -1,4 +1,4 @@
-use git2::{FetchOptions, Repository};
+use git2::{DiffOptions, FetchOptions, ObjectType, Oid, Repository};
 use std::path::Path;
 
 pub fn clone_or_pull(repo_url: &str, branch: &str, local_path: &Path) -> anyhow::Result<()> {
@@ -84,6 +84,76 @@ fn pull(local_path: &Path, branch: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+pub fn head_commit(local_path: &Path) -> anyhow::Result<String> {
+    let repo = Repository::open(local_path)?;
+    let oid = repo
+        .head()?
+        .peel_to_commit()
+        .map(|c| c.id())
+        .or_else(|_| {
+            repo.revparse_single("HEAD")
+                .and_then(|o| o.peel(ObjectType::Commit).map(|c| c.id()))
+        })?;
+    Ok(oid.to_string())
+}
+
+/// Diff `from_commit..HEAD` and return changed + deleted paths (repo-relative, `/` separators).
+pub fn changed_paths_since(
+    local_path: &Path,
+    from_commit: &str,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let repo = Repository::open(local_path)?;
+    let old_oid = Oid::from_str(from_commit)
+        .map_err(|e| anyhow::anyhow!("invalid synced commit {from_commit}: {e}"))?;
+    let old_tree = repo.find_commit(old_oid)?.tree()?;
+    let new_tree = repo.head()?.peel_to_tree()?;
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(false);
+    let diff = repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))?;
+
+    let mut changed = Vec::new();
+    let mut deleted = Vec::new();
+    diff.foreach(
+        &mut |delta, _| {
+            let status = delta.status();
+            match status {
+                git2::Delta::Deleted => {
+                    if let Some(path) = delta.old_file().path() {
+                        deleted.push(path.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+                git2::Delta::Added
+                | git2::Delta::Modified
+                | git2::Delta::Renamed
+                | git2::Delta::Copied
+                | git2::Delta::Typechange => {
+                    if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path())
+                    {
+                        changed.push(path.to_string_lossy().replace('\\', "/"));
+                    }
+                    if status == git2::Delta::Renamed {
+                        if let Some(old) = delta.old_file().path() {
+                            deleted.push(old.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        },
+        None,
+        None,
+        None,
+    )?;
+
+    changed.sort();
+    changed.dedup();
+    deleted.sort();
+    deleted.dedup();
+    Ok((changed, deleted))
 }
 
 pub fn remove_repo(local_path: &Path) -> anyhow::Result<()> {

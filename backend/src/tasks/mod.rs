@@ -67,7 +67,7 @@ impl DynamicLimiter {
 pub struct TaskManager {
     db: Database,
     config: Arc<Config>,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<crate::db::SyncTask>,
     limiter: Arc<DynamicLimiter>,
     /// Active cancel tokens keyed by library id.
     cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -76,6 +76,7 @@ pub struct TaskManager {
 impl TaskManager {
     pub fn new(db: Database, config: Config) -> Self {
         let (tx, _) = broadcast::channel(256);
+        db.set_task_events(tx.clone());
         let max_jobs = db
             .get_sync_settings(&config)
             .map(|s| s.max_jobs)
@@ -90,7 +91,7 @@ impl TaskManager {
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe(&self) -> broadcast::Receiver<crate::db::SyncTask> {
         self.tx.subscribe()
     }
 
@@ -156,9 +157,7 @@ impl TaskManager {
     {
         let limiter = self.limiter.clone();
         let db = self.db.clone();
-        let tx = self.tx.clone();
         let cancels = self.cancels.clone();
-        let _ = tx.send(task_id.clone());
 
         let _ = db.update_sync_task(
             &task_id,
@@ -194,7 +193,16 @@ impl TaskManager {
             Err(e) if is_cancelled(&e) || cancel.is_cancelled() => {
                 let count = db.count_library_components(&library_id).unwrap_or(0);
                 let msg = format!("已中断，保留已入库 {count} 个组件");
-                let _ = db.update_sync_task(&task_id, 100, &msg, Some("cancelled"));
+                let _ = db.update_sync_task_full(
+                    &task_id,
+                    100,
+                    &msg,
+                    Some("cancelled"),
+                    None,
+                    None,
+                    Some(count),
+                    None,
+                );
                 let _ = db.update_library_status(&library_id, "ready", Some(count));
                 let _ = db.log("info", &msg, Some(&library_id));
             }
@@ -218,7 +226,7 @@ impl TaskManager {
         }
     }
 
-    pub fn spawn_sync(&self, library_id: String) -> anyhow::Result<String> {
+    pub fn spawn_sync(&self, library_id: String, force_full: bool) -> anyhow::Result<String> {
         let library = self
             .db
             .get_library(&library_id)?
@@ -251,6 +259,7 @@ impl TaskManager {
                     &branch,
                     &local_path,
                     &name,
+                    force_full,
                     &cancel,
                 )
                 .await

@@ -17,6 +17,9 @@ pub struct Library {
     /// Last sync/ingest/fetch failure message (cleared on success)
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Git HEAD commit SHA from last successful sync (incremental baseline).
+    #[serde(default)]
+    pub synced_commit: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -98,6 +101,18 @@ pub struct SyncTask {
     pub status: String,
     pub progress: i32,
     pub message: String,
+    /// Components processed in the current indexing phase.
+    #[serde(default)]
+    pub processed: Option<i32>,
+    /// Total components to process in the current indexing phase.
+    #[serde(default)]
+    pub total: Option<i32>,
+    /// Live library component_count while syncing.
+    #[serde(default)]
+    pub component_count: Option<i64>,
+    /// full | incremental
+    #[serde(default)]
+    pub mode: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }

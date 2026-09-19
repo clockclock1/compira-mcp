@@ -4,11 +4,17 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::{Stream, StreamExt as _};
 
 use crate::db::generate_api_key;
 use crate::state::{AppState, AuthUser};
@@ -59,7 +65,9 @@ pub fn routes(state: AppState) -> Router {
         .route("/mcp/tools", get(list_mcp_tools))
         .route("/mcp/call", post(call_mcp_tool))
         .route("/mcp/activity", get(list_mcp_activity).delete(clear_mcp_activity))
+        .route("/mcp/activity/stream", get(stream_mcp_activity))
         .route("/tasks", get(list_tasks))
+        .route("/tasks/stream", get(stream_tasks))
         .route("/tasks/{id}", get(get_task))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
@@ -716,14 +724,23 @@ async fn delete_library(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SyncQuery {
+    /// When true, wipe and full re-index (ignore incremental baseline).
+    #[serde(default)]
+    full: Option<bool>,
+}
+
 async fn sync_library(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<SyncQuery>,
 ) -> impl IntoResponse {
-    match state.tasks.spawn_sync(id) {
+    let force_full = q.full.unwrap_or(false);
+    match state.tasks.spawn_sync(id, force_full) {
         Ok(task_id) => (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "task_id": task_id })),
+            Json(serde_json::json!({ "task_id": task_id, "full": force_full })),
         )
             .into_response(),
         Err(e) => err_response(e),
@@ -915,6 +932,34 @@ async fn list_tasks(
         Ok(items) => Json(items).into_response(),
         Err(e) => err_response(e),
     }
+}
+
+async fn stream_tasks(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.tasks.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(task) => {
+            let data = serde_json::to_string(&task).ok()?;
+            Some(Ok(Event::default().event("task").data(data)))
+        }
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn stream_mcp_activity(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.mcp_activity.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => {
+            let data = serde_json::to_string(&ev).ok()?;
+            Some(Ok(Event::default().event("activity").data(data)))
+        }
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn get_task(

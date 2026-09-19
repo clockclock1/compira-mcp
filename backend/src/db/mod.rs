@@ -8,11 +8,14 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    /// Live sync-task updates for SSE subscribers.
+    task_events: Arc<Mutex<Option<broadcast::Sender<SyncTask>>>>,
 }
 
 impl Database {
@@ -36,7 +39,19 @@ impl Database {
         init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            task_events: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Wire TaskManager broadcast so DB writes push SSE events.
+    pub fn set_task_events(&self, tx: broadcast::Sender<SyncTask>) {
+        *self.task_events.lock().unwrap() = Some(tx);
+    }
+
+    fn publish_task(&self, task: &SyncTask) {
+        if let Some(tx) = self.task_events.lock().unwrap().as_ref() {
+            let _ = tx.send(task.clone());
+        }
     }
 
     pub fn log(&self, level: &str, message: &str, context: Option<&str>) -> anyhow::Result<()> {
@@ -127,6 +142,7 @@ impl Database {
             rules: rules.map(String::from),
             source_type: source_type.into(),
             last_error: None,
+            synced_commit: None,
             last_synced_at: None,
             created_at: now,
         })
@@ -150,13 +166,14 @@ impl Database {
                 .get::<_, Option<String>>(10)?
                 .unwrap_or_else(|| "git".into()),
             last_error: row.get(11)?,
+            synced_commit: row.get(12)?,
         })
     }
 
     pub fn list_libraries(&self) -> anyhow::Result<Vec<Library>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, repo_url, branch, local_path, status, component_count, rules, last_synced_at, created_at, COALESCE(source_type, 'git'), last_error
+            "SELECT id, name, repo_url, branch, local_path, status, component_count, rules, last_synced_at, created_at, COALESCE(source_type, 'git'), last_error, synced_commit
              FROM libraries ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], Self::map_library_row)?;
@@ -166,13 +183,63 @@ impl Database {
     pub fn get_library(&self, id: &str) -> anyhow::Result<Option<Library>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, name, repo_url, branch, local_path, status, component_count, rules, last_synced_at, created_at, COALESCE(source_type, 'git'), last_error
+            "SELECT id, name, repo_url, branch, local_path, status, component_count, rules, last_synced_at, created_at, COALESCE(source_type, 'git'), last_error, synced_commit
              FROM libraries WHERE id = ?1",
             [id],
             Self::map_library_row,
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn set_library_synced_commit(&self, id: &str, commit: Option<&str>) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE libraries SET synced_commit = ?1 WHERE id = ?2",
+            params![commit, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_component_paths(&self, library_id: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT file_path FROM components WHERE library_id = ?1")?;
+        let rows = stmt.query_map([library_id], |row| row.get(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn delete_components_by_paths(
+        &self,
+        library_id: &str,
+        paths: &[String],
+    ) -> anyhow::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut find = tx.prepare(
+                "SELECT id FROM components WHERE library_id = ?1 AND file_path = ?2",
+            )?;
+            let mut del_fts =
+                tx.prepare("DELETE FROM components_fts WHERE component_id = ?1")?;
+            let mut del_comp =
+                tx.prepare("DELETE FROM components WHERE id = ?1")?;
+            for path in paths {
+                if let Ok(Some(cid)) = find
+                    .query_row(params![library_id, path], |r| r.get::<_, String>(0))
+                    .optional()
+                {
+                    let _ = del_fts.execute([&cid])?;
+                    deleted += del_comp.execute([&cid])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn get_component_id_by_path(
@@ -316,75 +383,113 @@ impl Database {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // Preserve stable ids for paths in this batch only (avoid full-library map)
         let library_id = &items[0].0.library_id;
         let mut existing: std::collections::HashMap<String, String> =
             std::collections::HashMap::with_capacity(items.len());
+
+        // One round-trip for the whole batch instead of N lookups.
         {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM components WHERE library_id = ?1 AND file_path = ?2",
-            )?;
-            for (component, _, _, _) in items {
-                if let Ok(Some(id)) = stmt
-                    .query_row(params![library_id, &component.file_path], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()
-                {
-                    existing.insert(component.file_path.clone(), id);
+            let mut placeholders = String::new();
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(items.len() + 1);
+            params_vec.push(rusqlite::types::Value::Text(library_id.clone()));
+            for (i, (component, _, _, _)) in items.iter().enumerate() {
+                if i > 0 {
+                    placeholders.push(',');
                 }
+                placeholders.push_str(&format!("?{}", i + 2));
+                params_vec.push(rusqlite::types::Value::Text(component.file_path.clone()));
+            }
+            let sql = format!(
+                "SELECT file_path, id FROM components WHERE library_id = ?1 AND file_path IN ({placeholders})"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows.flatten() {
+                existing.insert(row.0, row.1);
             }
         }
 
-        for (component, source, docs, examples) in items {
-            let mut component = component.clone();
-            if let Some(id) = existing.get(&component.file_path) {
-                component.id = id.clone();
-            }
-
-            Self::upsert_component_conn(&tx, &component, source)?;
-
-            if !docs.is_empty() {
-                tx.execute(
-                    "INSERT INTO component_docs (component_id, content) VALUES (?1, ?2)
-                     ON CONFLICT(component_id) DO UPDATE SET content = excluded.content",
-                    params![component.id, docs],
-                )?;
-            }
-
-            tx.execute(
-                "DELETE FROM component_examples WHERE component_id = ?1",
-                [&component.id],
+        {
+            let mut upsert_comp = tx.prepare(
+                "INSERT INTO components (id, library_id, name, file_path, framework, description, props_json, events_json, slots_json, tags_json, source_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(library_id, file_path) DO UPDATE SET
+                    name = excluded.name,
+                    framework = excluded.framework,
+                    description = excluded.description,
+                    props_json = excluded.props_json,
+                    events_json = excluded.events_json,
+                    slots_json = excluded.slots_json,
+                    tags_json = excluded.tags_json,
+                    source_content = excluded.source_content",
             )?;
-            for (title, code) in examples {
-                tx.execute(
-                    "INSERT INTO component_examples (id, component_id, title, code) VALUES (?1, ?2, ?3, ?4)",
-                    params![Uuid::new_v4().to_string(), component.id, title, code],
-                )?;
-            }
-
-            tx.execute(
-                "DELETE FROM components_fts WHERE component_id = ?1",
-                [&component.id],
+            let mut upsert_docs = tx.prepare(
+                "INSERT INTO component_docs (component_id, content) VALUES (?1, ?2)
+                 ON CONFLICT(component_id) DO UPDATE SET content = excluded.content",
             )?;
-            let props_text: String = component
-                .props
-                .iter()
-                .map(|p| format!("{} {}", p.name, p.description.as_deref().unwrap_or("")))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let events_text: String = component
-                .events
-                .iter()
-                .map(|e| e.name.clone())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let tags_text = component.tags.join(" ");
-            let snippet: String = source.chars().take(2000).collect();
-            tx.execute(
+            let mut del_examples =
+                tx.prepare("DELETE FROM component_examples WHERE component_id = ?1")?;
+            let mut ins_example = tx.prepare(
+                "INSERT INTO component_examples (id, component_id, title, code) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut del_fts = tx.prepare("DELETE FROM components_fts WHERE component_id = ?1")?;
+            let mut ins_fts = tx.prepare(
                 "INSERT INTO components_fts (component_id, library_id, library_name, name, description, props_text, events_text, tags_text, source_snippet)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+            )?;
+
+            for (component, source, docs, examples) in items {
+                let mut component = component.clone();
+                if let Some(id) = existing.get(&component.file_path) {
+                    component.id = id.clone();
+                }
+
+                upsert_comp.execute(params![
+                    component.id,
+                    component.library_id,
+                    component.name,
+                    component.file_path,
+                    component.framework,
+                    component.description,
+                    serde_json::to_string(&component.props)?,
+                    serde_json::to_string(&component.events)?,
+                    serde_json::to_string(&component.slots)?,
+                    serde_json::to_string(&component.tags)?,
+                    source,
+                ])?;
+
+                if !docs.is_empty() {
+                    upsert_docs.execute(params![component.id, docs])?;
+                }
+
+                del_examples.execute([&component.id])?;
+                for (title, code) in examples {
+                    ins_example.execute(params![
+                        Uuid::new_v4().to_string(),
+                        component.id,
+                        title,
+                        code
+                    ])?;
+                }
+
+                del_fts.execute([&component.id])?;
+                let props_text: String = component
+                    .props
+                    .iter()
+                    .map(|p| format!("{} {}", p.name, p.description.as_deref().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let events_text: String = component
+                    .events
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let tags_text = component.tags.join(" ");
+                let snippet: String = source.chars().take(8_000).collect();
+                ins_fts.execute(params![
                     component.id,
                     component.library_id,
                     library_name,
@@ -394,8 +499,8 @@ impl Database {
                     events_text,
                     tags_text,
                     snippet,
-                ],
-            )?;
+                ])?;
+            }
         }
 
         tx.commit()?;
@@ -479,7 +584,7 @@ impl Database {
                 props_text,
                 events_text,
                 tags_text,
-                source_snippet.chars().take(2000).collect::<String>(),
+                source_snippet.chars().take(8_000).collect::<String>(),
             ],
         )?;
         Ok(())
@@ -568,54 +673,73 @@ impl Database {
         })
     }
 
+/// FTS5 query restricted to one column, prefix-matched so partial identifiers hit.
+fn fts_column_query(column: &str, query: &str) -> String {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|w| !w.is_empty())
+        .take(8)
+        .map(|w| {
+            let safe = w.replace('"', "");
+            format!("{column} : \"{safe}\"*")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
     pub fn search_source(
         &self,
         query: &str,
         library_id: Option<&str>,
         limit: i64,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let fts_query = Self::fts_column_query("source_snippet", query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let conn = self.conn.lock().unwrap();
-        let pattern = format!("%{}%", query.replace('%', ""));
         let sql = if library_id.is_some() {
-            "SELECT c.id, c.name, c.file_path, c.library_id, l.name, substr(c.source_content, 1, 500)
-             FROM components c JOIN libraries l ON c.library_id = l.id
-             WHERE c.source_content LIKE ?1 AND c.library_id = ?2 LIMIT ?3"
+            "SELECT f.component_id, f.name, c.file_path, f.library_id, f.library_name,
+                    snippet(components_fts, 8, '', '', '…', 18)
+             FROM components_fts f
+             JOIN components c ON c.id = f.component_id
+             WHERE components_fts MATCH ?1 AND f.library_id = ?2
+             ORDER BY bm25(components_fts) LIMIT ?3"
         } else {
-            "SELECT c.id, c.name, c.file_path, c.library_id, l.name, substr(c.source_content, 1, 500)
-             FROM components c JOIN libraries l ON c.library_id = l.id
-             WHERE c.source_content LIKE ?1 LIMIT ?2"
+            "SELECT f.component_id, f.name, c.file_path, f.library_id, f.library_name,
+                    snippet(components_fts, 8, '', '', '…', 18)
+             FROM components_fts f
+             JOIN components c ON c.id = f.component_id
+             WHERE components_fts MATCH ?1
+             ORDER BY bm25(components_fts) LIMIT ?2"
+        };
+
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(serde_json::json!({
+                "component_id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "file_path": row.get::<_, String>(2)?,
+                "library_id": row.get::<_, String>(3)?,
+                "library_name": row.get::<_, String>(4)?,
+                "snippet": row.get::<_, String>(5)?,
+            }))
         };
 
         let mut results = Vec::new();
-        if let Some(lib_id) = library_id {
+        let query_result = if let Some(lib_id) = library_id {
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![pattern, lib_id, limit], |row| {
-                Ok(serde_json::json!({
-                    "component_id": row.get::<_, String>(0)?,
-                    "name": row.get::<_, String>(1)?,
-                    "file_path": row.get::<_, String>(2)?,
-                    "library_id": row.get::<_, String>(3)?,
-                    "library_name": row.get::<_, String>(4)?,
-                    "snippet": row.get::<_, String>(5)?,
-                }))
-            })?;
-            for r in rows.flatten() {
-                results.push(r);
-            }
+            stmt.query_map(params![fts_query, lib_id, limit], map_row)
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
         } else {
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![pattern, limit], |row| {
-                Ok(serde_json::json!({
-                    "component_id": row.get::<_, String>(0)?,
-                    "name": row.get::<_, String>(1)?,
-                    "file_path": row.get::<_, String>(2)?,
-                    "library_id": row.get::<_, String>(3)?,
-                    "library_name": row.get::<_, String>(4)?,
-                    "snippet": row.get::<_, String>(5)?,
-                }))
-            })?;
-            for r in rows.flatten() {
-                results.push(r);
+            stmt.query_map(params![fts_query, limit], map_row)
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+        };
+        match query_result {
+            Ok(rows) => results = rows,
+            Err(e) => {
+                tracing::warn!("FTS source search failed for `{fts_query}`: {e}");
+                return Ok(Vec::new());
             }
         }
         Ok(results)
@@ -873,42 +997,96 @@ impl Database {
              VALUES (?1, ?2, 'pending', 0, 'Waiting for job slot...', ?3)",
             params![id, library_id, now.to_rfc3339()],
         )?;
-        Ok(SyncTask {
+        let task = SyncTask {
             id,
             library_id: library_id.into(),
             status: "pending".into(),
             progress: 0,
             message: "Waiting for job slot...".into(),
+            processed: None,
+            total: None,
+            component_count: None,
+            mode: None,
             started_at: now,
             finished_at: None,
-        })
+        };
+        drop(conn);
+        self.publish_task(&task);
+        Ok(task)
     }
 
+    /// Update sync task progress; returns the full row and broadcasts for SSE.
     pub fn update_sync_task(
         &self,
         id: &str,
         progress: i32,
         message: &str,
         status: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        if let Some(s) = status {
-            let finished = if s == "completed" || s == "failed" || s == "cancelled" {
-                Some(Utc::now().to_rfc3339())
+    ) -> anyhow::Result<SyncTask> {
+        self.update_sync_task_full(id, progress, message, status, None, None, None, None)
+    }
+
+    pub fn update_sync_task_full(
+        &self,
+        id: &str,
+        progress: i32,
+        message: &str,
+        status: Option<&str>,
+        processed: Option<i32>,
+        total: Option<i32>,
+        component_count: Option<i64>,
+        mode: Option<&str>,
+    ) -> anyhow::Result<SyncTask> {
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(s) = status {
+                let finished = if s == "completed" || s == "failed" || s == "cancelled" {
+                    Some(Utc::now().to_rfc3339())
+                } else {
+                    None
+                };
+                conn.execute(
+                    "UPDATE sync_tasks SET
+                        progress = ?1,
+                        message = ?2,
+                        status = ?3,
+                        finished_at = COALESCE(?4, finished_at),
+                        processed = COALESCE(?5, processed),
+                        total = COALESCE(?6, total),
+                        component_count = COALESCE(?7, component_count),
+                        mode = COALESCE(?8, mode)
+                     WHERE id = ?9",
+                    params![
+                        progress,
+                        message,
+                        s,
+                        finished,
+                        processed,
+                        total,
+                        component_count,
+                        mode,
+                        id
+                    ],
+                )?;
             } else {
-                None
-            };
-            conn.execute(
-                "UPDATE sync_tasks SET progress = ?1, message = ?2, status = ?3, finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
-                params![progress, message, s, finished, id],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE sync_tasks SET progress = ?1, message = ?2 WHERE id = ?3",
-                params![progress, message, id],
-            )?;
+                conn.execute(
+                    "UPDATE sync_tasks SET
+                        progress = ?1,
+                        message = ?2,
+                        processed = COALESCE(?3, processed),
+                        total = COALESCE(?4, total),
+                        component_count = COALESCE(?5, component_count),
+                        mode = COALESCE(?6, mode)
+                     WHERE id = ?7",
+                    params![progress, message, processed, total, component_count, mode, id],
+                )?;
+            }
         }
-        Ok(())
+        let task = self
+            .get_sync_task(id)?
+            .ok_or_else(|| anyhow::anyhow!("sync task not found: {id}"))?;
+        self.publish_task(&task);
+        Ok(task)
     }
 
     /// Mark pending/running tasks for a library as cancelled. Returns how many rows changed.
@@ -923,27 +1101,45 @@ impl Database {
              WHERE library_id = ?2 AND status IN ('pending', 'running')",
             params![Utc::now().to_rfc3339(), library_id],
         )?;
+        drop(conn);
+        if n > 0 {
+            if let Ok(tasks) = self.list_sync_tasks(Some(library_id)) {
+                for t in tasks.into_iter().take(5) {
+                    if t.status == "cancelled" {
+                        self.publish_task(&t);
+                    }
+                }
+            }
+        }
         Ok(n)
+    }
+
+    fn map_sync_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
+        Ok(SyncTask {
+            id: row.get(0)?,
+            library_id: row.get(1)?,
+            status: row.get(2)?,
+            progress: row.get(3)?,
+            message: row.get(4)?,
+            started_at: row.get::<_, String>(5)?.parse().unwrap_or_else(|_| Utc::now()),
+            finished_at: row
+                .get::<_, Option<String>>(6)?
+                .and_then(|s| s.parse().ok()),
+            processed: row.get(7)?,
+            total: row.get(8)?,
+            component_count: row.get(9)?,
+            mode: row.get(10)?,
+        })
     }
 
     pub fn get_sync_task(&self, id: &str) -> anyhow::Result<Option<SyncTask>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, library_id, status, progress, message, started_at, finished_at FROM sync_tasks WHERE id = ?1",
+            "SELECT id, library_id, status, progress, message, started_at, finished_at,
+                    processed, total, component_count, mode
+             FROM sync_tasks WHERE id = ?1",
             [id],
-            |row| {
-                Ok(SyncTask {
-                    id: row.get(0)?,
-                    library_id: row.get(1)?,
-                    status: row.get(2)?,
-                    progress: row.get(3)?,
-                    message: row.get(4)?,
-                    started_at: row.get::<_, String>(5)?.parse().unwrap_or_else(|_| Utc::now()),
-                    finished_at: row
-                        .get::<_, Option<String>>(6)?
-                        .and_then(|s| s.parse().ok()),
-                })
-            },
+            Self::map_sync_task_row,
         )
         .optional()
         .map_err(Into::into)
@@ -953,36 +1149,26 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let (sql, param): (&str, Option<String>) = if let Some(lid) = library_id {
             (
-                "SELECT id, library_id, status, progress, message, started_at, finished_at FROM sync_tasks WHERE library_id = ?1 ORDER BY started_at DESC LIMIT 50",
+                "SELECT id, library_id, status, progress, message, started_at, finished_at,
+                        processed, total, component_count, mode
+                 FROM sync_tasks WHERE library_id = ?1 ORDER BY started_at DESC LIMIT 50",
                 Some(lid.to_string()),
             )
         } else {
             (
-                "SELECT id, library_id, status, progress, message, started_at, finished_at FROM sync_tasks ORDER BY started_at DESC LIMIT 50",
+                "SELECT id, library_id, status, progress, message, started_at, finished_at,
+                        processed, total, component_count, mode
+                 FROM sync_tasks ORDER BY started_at DESC LIMIT 50",
                 None,
             )
         };
 
         let mut stmt = conn.prepare(sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| {
-            Ok(SyncTask {
-                id: row.get(0)?,
-                library_id: row.get(1)?,
-                status: row.get(2)?,
-                progress: row.get(3)?,
-                message: row.get(4)?,
-                started_at: row.get::<_, String>(5)?.parse().unwrap_or_else(|_| Utc::now()),
-                finished_at: row
-                    .get::<_, Option<String>>(6)?
-                    .and_then(|s| s.parse().ok()),
-            })
-        };
-
         if let Some(p) = param {
-            let rows = stmt.query_map([p], map_row)?;
+            let rows = stmt.query_map([p], Self::map_sync_task_row)?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         } else {
-            let rows = stmt.query_map([], map_row)?;
+            let rows = stmt.query_map([], Self::map_sync_task_row)?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         }
     }

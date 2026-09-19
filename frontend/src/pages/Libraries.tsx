@@ -5,6 +5,7 @@ import AlertBanner from "../components/AlertBanner";
 import EmptyState from "../components/EmptyState";
 import Modal from "../components/Modal";
 import { PageMotion, ShineButton } from "../components/motion";
+import { openSse } from "../lib/sse";
 
 type Filter = "all" | "synced" | "syncing" | "failed";
 type CreateMode = "git" | "upload" | "fetch";
@@ -82,34 +83,118 @@ export default function Libraries() {
   }, [load]);
 
   useEffect(() => {
-    let wasRunning = false;
-    const interval = setInterval(() => {
+    let pollTimer: number | null = null;
+    let usePoll = false;
+    const wasRunning = { current: false };
+
+    const applyAll = (allTasks: SyncTask[]) => {
+      const running = allTasks.filter((t) => t.status === "running" || t.status === "pending");
+      const map: Record<string, SyncTask> = {};
+      for (const t of running) {
+        map[t.library_id] = t;
+        watchedTasks.current.add(t.id);
+      }
+      setTasks(map);
+      if (running.length > 0 || wasRunning.current) load();
+      wasRunning.current = running.length > 0;
+
+      for (const t of allTasks) {
+        if (t.status !== "failed") continue;
+        if (!watchedTasks.current.has(t.id) || seenFailedTasks.current.has(t.id)) continue;
+        seenFailedTasks.current.add(t.id);
+        const libName = libNameById.current[t.library_id];
+        const prefix = libName ? `「${libName}」` : "任务";
+        setError(`${prefix}失败：${t.message || "未知错误"}`);
+      }
+    };
+
+    const pollOnce = () => {
       api.tasks
         .list()
-        .then((allTasks) => {
-          const running = allTasks.filter((t) => t.status === "running" || t.status === "pending");
-          const map: Record<string, SyncTask> = {};
-          for (const t of running) {
-            map[t.library_id] = t;
-            watchedTasks.current.add(t.id);
-          }
-          setTasks(map);
-          // Live counts while jobs run; one more refresh when the last job finishes.
-          if (running.length > 0 || wasRunning) load();
-          wasRunning = running.length > 0;
-
-          for (const t of allTasks) {
-            if (t.status !== "failed") continue;
-            if (!watchedTasks.current.has(t.id) || seenFailedTasks.current.has(t.id)) continue;
-            seenFailedTasks.current.add(t.id);
-            const libName = libNameById.current[t.library_id];
-            const prefix = libName ? `「${libName}」` : "任务";
-            setError(`${prefix}失败：${t.message || "未知错误"}`);
-          }
-        })
+        .then(applyAll)
         .catch(() => {});
-    }, 2000);
-    return () => clearInterval(interval);
+    };
+
+    const startPoll = () => {
+      if (pollTimer != null) return;
+      usePoll = true;
+      pollOnce();
+      pollTimer = window.setInterval(pollOnce, 2500);
+    };
+
+    const stopSse = openSse("/tasks/stream", {
+      onOpen: () => pollOnce(),
+      onEvent: (_ev, data) => {
+        try {
+          const task = JSON.parse(data) as SyncTask;
+          setTasks((prev) => {
+            const next = { ...prev };
+            if (task.status === "running" || task.status === "pending") {
+              next[task.library_id] = task;
+              watchedTasks.current.add(task.id);
+            } else {
+              delete next[task.library_id];
+            }
+            return next;
+          });
+          if (task.component_count != null) {
+            setLibraries((libs) =>
+              libs.map((l) =>
+                l.id === task.library_id
+                  ? { ...l, component_count: task.component_count ?? l.component_count }
+                  : l,
+              ),
+            );
+          }
+          if (task.status === "running" || task.status === "pending") {
+            wasRunning.current = true;
+            load();
+          } else if (wasRunning.current) {
+            load();
+            // Refresh snapshot to know if other jobs remain.
+            api.tasks
+              .list()
+              .then((all) => {
+                wasRunning.current = all.some(
+                  (t) => t.status === "running" || t.status === "pending",
+                );
+              })
+              .catch(() => {
+                wasRunning.current = false;
+              });
+          }
+          if (
+            task.status === "failed" &&
+            watchedTasks.current.has(task.id) &&
+            !seenFailedTasks.current.has(task.id)
+          ) {
+            seenFailedTasks.current.add(task.id);
+            const libName = libNameById.current[task.library_id];
+            setError(`${libName ? `「${libName}」` : "任务"}失败：${task.message || "未知错误"}`);
+          }
+        } catch {
+          /* ignore */
+        }
+      },
+      onError: () => {
+        if (!usePoll) startPoll();
+      },
+    });
+
+    pollOnce();
+    const safety = window.setTimeout(() => {
+      if (!usePoll) {
+        pollTimer = window.setInterval(() => {
+          if (wasRunning.current) pollOnce();
+        }, 8000);
+      }
+    }, 3000);
+
+    return () => {
+      window.clearTimeout(safety);
+      stopSse();
+      if (pollTimer != null) window.clearInterval(pollTimer);
+    };
   }, [load]);
 
   useEffect(() => {
