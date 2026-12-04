@@ -17,7 +17,7 @@ jobs:
           - ubuntu-latest      # linux/amd64
           - windows-latest     # windows/amd64
           - macos-latest       # macos/arm64 (Apple Silicon)
-          - macos-13           # macos/amd64 (Intel)
+          - macos-15-intel     # macos/amd64 (Intel)
     defaults:
       run:
         working-directory: backend
