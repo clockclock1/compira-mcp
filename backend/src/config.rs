@@ -60,8 +60,7 @@ impl Config {
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok()),
             llm_base_url: std::env::var("COMPIRA_LLM_BASE_URL")
                 .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
-            llm_model: std::env::var("COMPIRA_LLM_MODEL")
-                .unwrap_or_else(|_| "gpt-4o-mini".into()),
+            llm_model: std::env::var("COMPIRA_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into()),
             max_jobs: env_usize("COMPIRA_MAX_JOBS", 3).clamp(1, 64),
             ingest_batch_size: env_usize("COMPIRA_INGEST_BATCH_SIZE", 250).clamp(20, 5000),
             download_concurrency: env_usize("COMPIRA_DOWNLOAD_CONCURRENCY", 8).clamp(1, 64),
@@ -96,7 +95,10 @@ fn env_u64(key: &str, default: u64) -> u64 {
 
 fn env_bool(key: &str, default: bool) -> bool {
     match std::env::var(key) {
-        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
         Err(_) => default,
     }
 }

@@ -19,6 +19,7 @@
 - [MCP 工具](#mcp-工具)
 - [REST API](#rest-api)
 - [组件入库](#组件入库)
+- [索引质量与组件库推荐](#索引质量与组件库推荐)
 - [CI / Release](#ci--release)
 - [目录结构](#目录结构)
 
@@ -340,11 +341,17 @@ curl -X POST "http://localhost:8080/api/libraries/<id>/fetch" \
 
 ## 组件入库
 
-1. **Git**：`source_type=git` + `repo_url` → 同步 → 全量扫描 `.vue` / `.uvue` / `.tsx` / `.jsx`
+1. **Git**：`source_type=git` + `repo_url` → 同步 → 扫描组件文件；批量模式默认只收录 UI 组件文件与 Angular / Lit / Flutter 入口文件
 2. **上传**：multipart 文件 → 解析；可选 AI 补文档 / 示例；名称可留空由 AI 命名
 3. **AI 拉取**：自然语言 → LLM 规划 raw URL → 下载入库（需配置 LLM）
 
-解析能力：`defineProps`（类型 / 运行时）、`withDefaults`、`defineEmits`、`defineModel`、`defineOptions`、JSDoc、具名 slot、邻接 `.md` / `examples/`。
+解析能力：`defineProps`（类型 / 运行时）、`withDefaults`、`defineEmits`、`defineModel`、`defineOptions`、JSDoc、具名 / 默认 slot、邻接 `.md` / `examples/`。
+
+入库质量规则：
+
+- 批量扫描排除 `docs/`、`demo/`、`examples/`、`tests/`、`stories/`、`__tests__/`、`.spec.*`、`.test.*`、`node_modules/`、`dist/` 等非组件目录与文件。
+- 组件名拒绝空值、`index` / `main` / `default` / `Unknown`、纯数字、含 `${}` / 括号 / URL 等占位或路由名；`index.vue` 回退到父目录名，仍无法推断时保留 `Unknown` 以便人工复核。
+- Props / Events / Slots 去重时保留字段更完整的定义，避免重复或空壳元数据覆盖正确结果。
 
 库规则（每行一条）：
 
@@ -356,13 +363,34 @@ prefer:Cmp
 
 ---
 
+## 索引质量与组件库推荐
+
+完整审计与证据见 [组件库质量评估与添加建议.md](./组件库质量评估与添加建议.md)。核心结论：先修复解析与去重，再扩充组件库数量。
+
+当前索引质量原则：
+
+1. 只把真实 UI 组件文件作为索引入口，排除 demo / docs / stories / tests / 路由页等噪声。
+2. 组件名必须有语义，不允许模板表达式、纯数字、CSS 变量、括号路由名或作者名。
+3. 同名元数据按完整度合并，不重复入库。
+4. 解析器改动必须有 golden / 回归测试；CI 在 push 与 PR 均运行格式检查和测试。
+
+评估后的推荐顺序：
+
+- 视觉特效 / 动画：React Bits、MagicUI、Cult UI、Animate UI、Kokonut UI、TweakCN；页面片段可加 HyperUI。
+- 生产级组件知识：shadcn/ui（重建索引）、HeroUI、Nuxt UI、Radix Primitives、Mantine、DaisyUI；企业级也可保留 Ant Design、Element Plus。
+- 暂缓：PrimeVue / PrimeVue Volt（已重复）、shadcn-vue（先重建索引）、大量已有但样本很差的库（先优化索引）。
+
+新增组件库前建议先抽样检查前 30 条组件的名称、描述、Props、Events、Slots 覆盖率；覆盖率过低时优先重建索引，不要重复添加同类库。
+
+---
+
 ## CI / Release
 
 工作流对齐 [Failover-Proxy](https://github.com/clockclock1/Failover-Proxy/tree/main/.github/workflows)：
 
 | Workflow | 触发 | 作用 |
 |----------|------|------|
-| `ci.yml` | PR / 手动 | 多 OS `cargo check` + 前端 build |
+| `ci.yml` | push(main) / PR / 手动 | 多 OS `cargo fmt --check` + `cargo test --locked` + 前端 build |
 | `build-binaries.yml` | **Release published** | 6 平台可执行文件 + 含 `static/` 的压缩包，挂到 Release |
 | `docker.yml` | **Release published** | 编译 linux amd64/arm64 → 构建并推送 `ghcr.io/.../compira-mcp` 多架构镜像 |
 

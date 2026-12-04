@@ -114,7 +114,12 @@ impl McpActivity {
 
     pub fn list(&self, limit: usize) -> Vec<McpCallEvent> {
         let guard = self.inner.lock().unwrap();
-        guard.iter().rev().take(limit.clamp(1, RING_CAP)).cloned().collect()
+        guard
+            .iter()
+            .rev()
+            .take(limit.clamp(1, RING_CAP))
+            .cloned()
+            .collect()
     }
 
     pub fn clear(&self) {

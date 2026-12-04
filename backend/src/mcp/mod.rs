@@ -14,7 +14,7 @@ use crate::tools_exec::execute_tool;
 
 pub mod activity;
 pub mod validate;
-pub use activity::{McpActivity, McpCaller, McpCallEvent};
+pub use activity::{McpActivity, McpCallEvent, McpCaller};
 pub use validate::validate_code_internal;
 
 #[derive(Clone)]
@@ -105,7 +105,9 @@ impl CompiraMcpServer {
         }
     }
 
-    #[tool(description = "Search indexed frontend components by name, props, events, tags or description")]
+    #[tool(
+        description = "Search indexed frontend components by name, props, events, tags or description"
+    )]
     async fn search_components(
         &self,
         Parameters(args): Parameters<SearchComponentsArgs>,
@@ -237,7 +239,12 @@ pub fn create_mcp_service(
     // which Cursor surfaces as "Needs authentication". API Key middleware already protects /mcp.
     let config = mcp_http_config();
     StreamableHttpService::new(
-        move || Ok(CompiraMcpServer::new(db_clone.clone(), activity_clone.clone())),
+        move || {
+            Ok(CompiraMcpServer::new(
+                db_clone.clone(),
+                activity_clone.clone(),
+            ))
+        },
         LocalSessionManager::default().into(),
         config,
     )

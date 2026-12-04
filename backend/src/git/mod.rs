@@ -88,14 +88,10 @@ fn pull(local_path: &Path, branch: &str) -> anyhow::Result<()> {
 
 pub fn head_commit(local_path: &Path) -> anyhow::Result<String> {
     let repo = Repository::open(local_path)?;
-    let oid = repo
-        .head()?
-        .peel_to_commit()
-        .map(|c| c.id())
-        .or_else(|_| {
-            repo.revparse_single("HEAD")
-                .and_then(|o| o.peel(ObjectType::Commit).map(|c| c.id()))
-        })?;
+    let oid = repo.head()?.peel_to_commit().map(|c| c.id()).or_else(|_| {
+        repo.revparse_single("HEAD")
+            .and_then(|o| o.peel(ObjectType::Commit).map(|c| c.id()))
+    })?;
     Ok(oid.to_string())
 }
 

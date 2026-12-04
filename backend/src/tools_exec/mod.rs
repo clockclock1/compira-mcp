@@ -3,11 +3,7 @@ use serde_json::Value;
 use crate::db::Database;
 use crate::mcp::validate_code_internal;
 
-pub async fn execute_tool(
-    db: &Database,
-    tool: &str,
-    args: Value,
-) -> anyhow::Result<Value> {
+pub async fn execute_tool(db: &Database, tool: &str, args: Value) -> anyhow::Result<Value> {
     match tool {
         "search_components" => {
             let query = args["query"].as_str().unwrap_or("").to_string();

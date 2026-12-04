@@ -126,19 +126,10 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE libraries ADD COLUMN source_type TEXT NOT NULL DEFAULT 'git'",
         [],
     );
-    let _ = conn.execute(
-        "ALTER TABLE libraries ADD COLUMN last_error TEXT",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE libraries ADD COLUMN synced_commit TEXT",
-        [],
-    );
+    let _ = conn.execute("ALTER TABLE libraries ADD COLUMN last_error TEXT", []);
+    let _ = conn.execute("ALTER TABLE libraries ADD COLUMN synced_commit TEXT", []);
     let _ = conn.execute("ALTER TABLE api_keys ADD COLUMN key_secret TEXT", []);
-    let _ = conn.execute(
-        "ALTER TABLE sync_tasks ADD COLUMN processed INTEGER",
-        [],
-    );
+    let _ = conn.execute("ALTER TABLE sync_tasks ADD COLUMN processed INTEGER", []);
     let _ = conn.execute("ALTER TABLE sync_tasks ADD COLUMN total INTEGER", []);
     let _ = conn.execute(
         "ALTER TABLE sync_tasks ADD COLUMN component_count INTEGER",

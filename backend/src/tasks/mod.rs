@@ -248,23 +248,28 @@ impl TaskManager {
         let this = self.clone();
 
         tokio::spawn(async move {
-            this.run_job(task_id.clone(), lib_id.clone(), cancel, move |cancel| async move {
-                indexer::sync_or_reindex(
-                    &db,
-                    config.as_ref(),
-                    &task_id,
-                    &lib_id,
-                    &source_type,
-                    &repo_url,
-                    &branch,
-                    &local_path,
-                    &name,
-                    force_full,
-                    &cancel,
-                )
-                .await
-                .map(|_| ())
-            })
+            this.run_job(
+                task_id.clone(),
+                lib_id.clone(),
+                cancel,
+                move |cancel| async move {
+                    indexer::sync_or_reindex(
+                        &db,
+                        config.as_ref(),
+                        &task_id,
+                        &lib_id,
+                        &source_type,
+                        &repo_url,
+                        &branch,
+                        &local_path,
+                        &name,
+                        force_full,
+                        &cancel,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
             .await;
         });
 
@@ -295,21 +300,26 @@ impl TaskManager {
         let this = self.clone();
 
         tokio::spawn(async move {
-            this.run_job(task_id.clone(), lib_id.clone(), cancel, move |cancel| async move {
-                indexer::ingest_files(
-                    &db,
-                    Some(config.as_ref()),
-                    &task_id,
-                    &lib_id,
-                    &local_path,
-                    &name,
-                    &relative_paths,
-                    auto_name,
-                    &cancel,
-                )
-                .await
-                .map(|_| ())
-            })
+            this.run_job(
+                task_id.clone(),
+                lib_id.clone(),
+                cancel,
+                move |cancel| async move {
+                    indexer::ingest_files(
+                        &db,
+                        Some(config.as_ref()),
+                        &task_id,
+                        &lib_id,
+                        &local_path,
+                        &name,
+                        &relative_paths,
+                        auto_name,
+                        &cancel,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
             .await;
         });
 
@@ -350,21 +360,26 @@ impl TaskManager {
         let this = self.clone();
 
         tokio::spawn(async move {
-            this.run_job(task_id.clone(), lib_id.clone(), cancel, move |cancel| async move {
-                indexer::fetch_and_ingest(
-                    &db,
-                    config.as_ref(),
-                    &task_id,
-                    &lib_id,
-                    &local_path,
-                    &name,
-                    &prompt,
-                    auto_name,
-                    &cancel,
-                )
-                .await
-                .map(|_| ())
-            })
+            this.run_job(
+                task_id.clone(),
+                lib_id.clone(),
+                cancel,
+                move |cancel| async move {
+                    indexer::fetch_and_ingest(
+                        &db,
+                        config.as_ref(),
+                        &task_id,
+                        &lib_id,
+                        &local_path,
+                        &name,
+                        &prompt,
+                        auto_name,
+                        &cancel,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
             .await;
         });
 

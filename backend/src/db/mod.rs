@@ -74,7 +74,10 @@ impl Database {
                 level: row.get(1)?,
                 message: row.get(2)?,
                 context: row.get(3)?,
-                created_at: row.get::<_, String>(4)?.parse().unwrap_or_else(|_| Utc::now()),
+                created_at: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or_else(|_| Utc::now()),
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -161,7 +164,10 @@ impl Database {
             last_synced_at: row
                 .get::<_, Option<String>>(8)?
                 .and_then(|s| s.parse().ok()),
-            created_at: row.get::<_, String>(9)?.parse().unwrap_or_else(|_| Utc::now()),
+            created_at: row
+                .get::<_, String>(9)?
+                .parse()
+                .unwrap_or_else(|_| Utc::now()),
             source_type: row
                 .get::<_, Option<String>>(10)?
                 .unwrap_or_else(|| "git".into()),
@@ -203,8 +209,7 @@ impl Database {
 
     pub fn list_component_paths(&self, library_id: &str) -> anyhow::Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT file_path FROM components WHERE library_id = ?1")?;
+        let mut stmt = conn.prepare("SELECT file_path FROM components WHERE library_id = ?1")?;
         let rows = stmt.query_map([library_id], |row| row.get(0))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -221,13 +226,10 @@ impl Database {
         let tx = conn.transaction()?;
         let mut deleted = 0usize;
         {
-            let mut find = tx.prepare(
-                "SELECT id FROM components WHERE library_id = ?1 AND file_path = ?2",
-            )?;
-            let mut del_fts =
-                tx.prepare("DELETE FROM components_fts WHERE component_id = ?1")?;
-            let mut del_comp =
-                tx.prepare("DELETE FROM components WHERE id = ?1")?;
+            let mut find =
+                tx.prepare("SELECT id FROM components WHERE library_id = ?1 AND file_path = ?2")?;
+            let mut del_fts = tx.prepare("DELETE FROM components_fts WHERE component_id = ?1")?;
+            let mut del_comp = tx.prepare("DELETE FROM components WHERE id = ?1")?;
             for path in paths {
                 if let Ok(Some(cid)) = find
                     .query_row(params![library_id, path], |r| r.get::<_, String>(0))
@@ -673,19 +675,19 @@ impl Database {
         })
     }
 
-/// FTS5 query restricted to one column, prefix-matched so partial identifiers hit.
-fn fts_column_query(column: &str, query: &str) -> String {
-    query
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .filter(|w| !w.is_empty())
-        .take(8)
-        .map(|w| {
-            let safe = w.replace('"', "");
-            format!("{column} : \"{safe}\"*")
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
-}
+    /// FTS5 query restricted to one column, prefix-matched so partial identifiers hit.
+    fn fts_column_query(column: &str, query: &str) -> String {
+        query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .filter(|w| !w.is_empty())
+            .take(8)
+            .map(|w| {
+                let safe = w.replace('"', "");
+                format!("{column} : \"{safe}\"*")
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
 
     pub fn search_source(
         &self,
@@ -929,7 +931,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
                 name: row.get(1)?,
                 key_prefix: row.get(2)?,
                 key: secret.filter(|s| !s.is_empty()),
-                created_at: row.get::<_, String>(4)?.parse().unwrap_or_else(|_| Utc::now()),
+                created_at: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or_else(|_| Utc::now()),
                 last_used_at: row
                     .get::<_, Option<String>>(5)?
                     .and_then(|s| s.parse().ok()),
@@ -1078,7 +1083,15 @@ fn fts_column_query(column: &str, query: &str) -> String {
                         component_count = COALESCE(?5, component_count),
                         mode = COALESCE(?6, mode)
                      WHERE id = ?7",
-                    params![progress, message, processed, total, component_count, mode, id],
+                    params![
+                        progress,
+                        message,
+                        processed,
+                        total,
+                        component_count,
+                        mode,
+                        id
+                    ],
                 )?;
             }
         }
@@ -1121,7 +1134,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
             status: row.get(2)?,
             progress: row.get(3)?,
             message: row.get(4)?,
-            started_at: row.get::<_, String>(5)?.parse().unwrap_or_else(|_| Utc::now()),
+            started_at: row
+                .get::<_, String>(5)?
+                .parse()
+                .unwrap_or_else(|_| Utc::now()),
             finished_at: row
                 .get::<_, Option<String>>(6)?
                 .and_then(|s| s.parse().ok()),
@@ -1175,8 +1191,7 @@ fn fts_column_query(column: &str, query: &str) -> String {
 
     pub fn stats(&self) -> anyhow::Result<serde_json::Value> {
         let conn = self.conn.lock().unwrap();
-        let libraries: i64 =
-            conn.query_row("SELECT COUNT(*) FROM libraries", [], |r| r.get(0))?;
+        let libraries: i64 = conn.query_row("SELECT COUNT(*) FROM libraries", [], |r| r.get(0))?;
         let components: i64 =
             conn.query_row("SELECT COUNT(*) FROM components", [], |r| r.get(0))?;
         let api_keys: i64 = conn.query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get(0))?;
@@ -1226,7 +1241,14 @@ fn fts_column_query(column: &str, query: &str) -> String {
         conn.execute(
             "INSERT INTO users (id, username, password_hash, role, display_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, username, password_hash, role, display_name, now.to_rfc3339()],
+            params![
+                id,
+                username,
+                password_hash,
+                role,
+                display_name,
+                now.to_rfc3339()
+            ],
         )?;
         Ok(User {
             id,
@@ -1251,7 +1273,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
                         username: row.get(1)?,
                         role: row.get(3)?,
                         display_name: row.get(4)?,
-                        created_at: row.get::<_, String>(5)?.parse().unwrap_or_else(|_| Utc::now()),
+                        created_at: row
+                            .get::<_, String>(5)?
+                            .parse()
+                            .unwrap_or_else(|_| Utc::now()),
                         last_login_at: row
                             .get::<_, Option<String>>(6)?
                             .and_then(|s| s.parse().ok()),
@@ -1297,7 +1322,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
                 username: row.get(1)?,
                 role: row.get(2)?,
                 display_name: row.get(3)?,
-                created_at: row.get::<_, String>(4)?.parse().unwrap_or_else(|_| Utc::now()),
+                created_at: row
+                    .get::<_, String>(4)?
+                    .parse()
+                    .unwrap_or_else(|_| Utc::now()),
                 last_login_at: row
                     .get::<_, Option<String>>(5)?
                     .and_then(|s| s.parse().ok()),
@@ -1326,7 +1354,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
 
     pub fn update_user_role(&self, id: &str, role: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![role, id])?;
+        conn.execute(
+            "UPDATE users SET role = ?1 WHERE id = ?2",
+            params![role, id],
+        )?;
         Ok(())
     }
 
@@ -1345,7 +1376,12 @@ fn fts_column_query(column: &str, query: &str) -> String {
         Ok(())
     }
 
-    pub fn create_session(&self, user_id: &str, token: &str, expires_at: DateTime<Utc>) -> anyhow::Result<()> {
+    pub fn create_session(
+        &self,
+        user_id: &str,
+        token: &str,
+        expires_at: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
         let id = Uuid::new_v4().to_string();
         let token_hash = hash_key(token);
         let now = Utc::now();
@@ -1479,7 +1515,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
     }
 
     /// Resolve LLM settings from DB; fill missing fields from env-backed defaults.
-    pub fn get_llm_settings(&self, defaults: &crate::config::Config) -> anyhow::Result<LlmSettings> {
+    pub fn get_llm_settings(
+        &self,
+        defaults: &crate::config::Config,
+    ) -> anyhow::Result<LlmSettings> {
         let api_key = self
             .get_setting("llm_api_key")?
             .filter(|s| !s.trim().is_empty())
@@ -1715,16 +1754,10 @@ fn fts_column_query(column: &str, query: &str) -> String {
         defaults: &crate::config::Config,
     ) -> anyhow::Result<crate::db::AuthSettings> {
         if let Some(v) = session_ttl_hours {
-            self.set_setting(
-                "auth_session_ttl_hours",
-                &v.clamp(1, 24 * 90).to_string(),
-            )?;
+            self.set_setting("auth_session_ttl_hours", &v.clamp(1, 24 * 90).to_string())?;
         }
         if let Some(v) = remember_me_ttl_hours {
-            self.set_setting(
-                "auth_remember_ttl_hours",
-                &v.clamp(1, 24 * 365).to_string(),
-            )?;
+            self.set_setting("auth_remember_ttl_hours", &v.clamp(1, 24 * 365).to_string())?;
         }
         if let Some(v) = sliding {
             self.set_setting("auth_session_sliding", if v { "true" } else { "false" })?;
@@ -1765,13 +1798,17 @@ fn fts_column_query(column: &str, query: &str) -> String {
     pub fn storage_table_stats(&self) -> anyhow::Result<crate::db::StorageTableStats> {
         let conn = self.conn.lock().unwrap();
         let components_rows: u64 = conn
-            .query_row("SELECT COUNT(*) FROM components", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM components", [], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap_or(0) as u64;
         let libraries_rows: u64 = conn
             .query_row("SELECT COUNT(*) FROM libraries", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as u64;
         let sync_tasks_rows: u64 = conn
-            .query_row("SELECT COUNT(*) FROM sync_tasks", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM sync_tasks", [], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap_or(0) as u64;
         let app_logs_rows: u64 = conn
             .query_row("SELECT COUNT(*) FROM app_logs", [], |r| r.get::<_, i64>(0))

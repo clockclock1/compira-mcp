@@ -81,18 +81,38 @@ pub fn detect_repo_intent(prompt: &str) -> Option<(String, String, bool)> {
             let l = t.to_lowercase();
             !matches!(
                 l.as_str(),
-                "git" | "github" | "gitlab" | "gitee" | "repo" | "仓库" | "组件库" | "拉取" | "导入" | "clone"
+                "git"
+                    | "github"
+                    | "gitlab"
+                    | "gitee"
+                    | "repo"
+                    | "仓库"
+                    | "组件库"
+                    | "拉取"
+                    | "导入"
+                    | "clone"
             )
         })
         .collect::<Vec<_>>()
         .join(" ");
 
     let whole_keywords = [
-        "全部", "所有", "整个", "整库", "批量", "全量", "所有组件", "全部组件",
-        "whole", "all", "entire", "everything",
+        "全部",
+        "所有",
+        "整个",
+        "整库",
+        "批量",
+        "全量",
+        "所有组件",
+        "全部组件",
+        "whole",
+        "all",
+        "entire",
+        "everything",
     ];
     let has_whole = whole_keywords.iter().any(|k| {
-        leftover.to_lowercase().contains(&k.to_lowercase()) || prompt.to_lowercase().contains(&k.to_lowercase())
+        leftover.to_lowercase().contains(&k.to_lowercase())
+            || prompt.to_lowercase().contains(&k.to_lowercase())
     });
 
     // Only URL (maybe plus 全部…) => whole repo. Named component => not whole.
@@ -161,8 +181,8 @@ pub async fn suggest_library_name(
     );
     let content = chat_completion(llm, api_key, system, &user).await?;
     let cleaned = strip_fence(&content);
-    let v: serde_json::Value = serde_json::from_str(&cleaned)
-        .map_err(|e| anyhow::anyhow!("invalid name JSON: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&cleaned).map_err(|e| anyhow::anyhow!("invalid name JSON: {e}"))?;
     let name = v["library_name"]
         .as_str()
         .map(|s| s.trim().to_string())

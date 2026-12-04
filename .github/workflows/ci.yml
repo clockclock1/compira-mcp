@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -37,8 +39,11 @@ jobs:
         with:
           workspaces: backend
 
-      - name: cargo check
-        run: cargo check --locked
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo test
+        run: cargo test --locked
 
   frontend:
     name: frontend

@@ -285,9 +285,9 @@ pub fn run_cleanup(
                 result.orphan_repos_bytes += bytes;
                 result.orphan_repos_removed += 1;
                 if opts.dry_run {
-                    result
-                        .messages
-                        .push(format!("[dry-run] would remove orphan repo {id} ({bytes} bytes)"));
+                    result.messages.push(format!(
+                        "[dry-run] would remove orphan repo {id} ({bytes} bytes)"
+                    ));
                 } else if let Err(e) = git::remove_repo(&entry.path()) {
                     result.errors.push(format!("orphan {id}: {e}"));
                 } else {
@@ -304,7 +304,11 @@ pub fn run_cleanup(
                 if n > 0 {
                     result.messages.push(format!(
                         "{} {n} finished sync_tasks older than {days}d",
-                        if opts.dry_run { "would delete" } else { "deleted" }
+                        if opts.dry_run {
+                            "would delete"
+                        } else {
+                            "deleted"
+                        }
                     ));
                 }
             }
@@ -319,7 +323,11 @@ pub fn run_cleanup(
                 if n > 0 {
                     result.messages.push(format!(
                         "{} {n} app_logs older than {days}d",
-                        if opts.dry_run { "would delete" } else { "deleted" }
+                        if opts.dry_run {
+                            "would delete"
+                        } else {
+                            "deleted"
+                        }
                     ));
                 }
             }
@@ -334,7 +342,11 @@ pub fn run_cleanup(
                 if n > 0 {
                     result.messages.push(format!(
                         "{} {n} expired sessions",
-                        if opts.dry_run { "would delete" } else { "deleted" }
+                        if opts.dry_run {
+                            "would delete"
+                        } else {
+                            "deleted"
+                        }
                     ));
                 }
             }
@@ -346,12 +358,16 @@ pub fn run_cleanup(
         match db.wal_checkpoint_truncate() {
             Ok(()) => {
                 result.wal_checkpoint = true;
-                result.messages.push("WAL checkpoint (TRUNCATE) done".into());
+                result
+                    .messages
+                    .push("WAL checkpoint (TRUNCATE) done".into());
             }
             Err(e) => result.errors.push(format!("wal_checkpoint: {e}")),
         }
     } else if opts.wal_checkpoint && opts.dry_run {
-        result.messages.push("[dry-run] would run WAL checkpoint".into());
+        result
+            .messages
+            .push("[dry-run] would run WAL checkpoint".into());
     }
 
     if opts.vacuum && !opts.dry_run {
@@ -408,7 +424,9 @@ pub fn collect_memory_report(db: &Database, tasks: &TaskManager) -> MemoryReport
             key: "task_queue".into(),
             label: "同步任务并发".into(),
             bytes: None,
-            detail: format!("当前运行 {active} / 上限 {max_jobs}；每个任务可能带 Rayon 解析线程与源码批次"),
+            detail: format!(
+                "当前运行 {active} / 上限 {max_jobs}；每个任务可能带 Rayon 解析线程与源码批次"
+            ),
         },
     ];
 

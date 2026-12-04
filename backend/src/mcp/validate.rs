@@ -10,9 +10,7 @@ pub fn validate_code_internal(
     let mut violations = Vec::new();
 
     let libraries = if let Some(lid) = library_id {
-        db.get_library(lid)?
-            .map(|l| vec![l])
-            .unwrap_or_default()
+        db.get_library(lid)?.map(|l| vec![l]).unwrap_or_default()
     } else {
         db.list_libraries()?
     };

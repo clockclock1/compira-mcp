@@ -382,8 +382,8 @@ pub async fn sync_or_reindex(
 
     // Soft reindex: upsert all current paths, drop orphans.
     let root = local_path.to_path_buf();
-    let paths = tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk))
-        .await?;
+    let paths =
+        tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk)).await?;
     ensure_not_cancelled(cancel)?;
     if paths.is_empty() {
         anyhow::bail!(
@@ -392,8 +392,7 @@ pub async fn sync_or_reindex(
     }
 
     let existing = db.list_component_paths(library_id)?;
-    let path_set: std::collections::HashSet<&str> =
-        paths.iter().map(|s| s.as_str()).collect();
+    let path_set: std::collections::HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
     let orphans: Vec<String> = existing
         .into_iter()
         .filter(|p| !path_set.contains(p.as_str()))
@@ -450,7 +449,10 @@ pub async fn ingest_files(
     db.update_sync_task(
         task_id,
         10,
-        &format!("Parsing {} uploaded/fetched file(s)...", relative_paths.len()),
+        &format!(
+            "Parsing {} uploaded/fetched file(s)...",
+            relative_paths.len()
+        ),
         None,
     )?;
 
@@ -582,7 +584,9 @@ pub async fn fetch_and_ingest(
                 Err(e) => {
                     let msg = e.to_string();
                     if llm.as_ref().is_some_and(|s| s.enabled()) {
-                        tracing::warn!("whole-repo clone failed, will ask AI for other links: {msg}");
+                        tracing::warn!(
+                            "whole-repo clone failed, will ask AI for other links: {msg}"
+                        );
                         failure_ctx = Some(format!(
                             "克隆仓库失败 ({repo_url}@{branch}): {msg}\n请改为 mode=urls，给出其他可直连的组件文件地址（不要重复失败仓库的同一路径）。"
                         ));
@@ -610,16 +614,16 @@ pub async fn fetch_and_ingest(
             None,
         )?;
 
-        let plan = match ai::plan_fetch_urls_with_context(&llm, prompt, failure_ctx.as_deref()).await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                last_error = e.to_string();
-                failure_ctx = Some(format!("AI planning failed: {last_error}"));
-                tracing::warn!("AI plan attempt {attempt}/{max_attempts} failed: {last_error}");
-                continue;
-            }
-        };
+        let plan =
+            match ai::plan_fetch_urls_with_context(&llm, prompt, failure_ctx.as_deref()).await {
+                Ok(p) => p,
+                Err(e) => {
+                    last_error = e.to_string();
+                    failure_ctx = Some(format!("AI planning failed: {last_error}"));
+                    tracing::warn!("AI plan attempt {attempt}/{max_attempts} failed: {last_error}");
+                    continue;
+                }
+            };
 
         if let Some(note) = &plan.note {
             let _ = db.log(
@@ -639,7 +643,11 @@ pub async fn fetch_and_ingest(
             {
                 let _ = db.update_library_name(library_id, n);
                 resolved_name = n.to_string();
-                let _ = db.log("info", &format!("Library auto-named: {n}"), Some(library_id));
+                let _ = db.log(
+                    "info",
+                    &format!("Library auto-named: {n}"),
+                    Some(library_id),
+                );
             }
         }
 
@@ -912,8 +920,7 @@ async fn ingest_path_list(
         let force = processed >= total || throttle.should_emit();
         if force {
             live_count = publish_progress_count(db, library_id).unwrap_or(live_count);
-            let progress =
-                progress_start + ((processed as i32 * span) / total.max(1) as i32);
+            let progress = progress_start + ((processed as i32 * span) / total.max(1) as i32);
             let _ = report_progress(
                 db,
                 task_id,
@@ -957,8 +964,8 @@ async fn ingest_directory_chunked(
         mode,
     );
     let root = local_path.to_path_buf();
-    let paths = tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk))
-        .await?;
+    let paths =
+        tokio::task::spawn_blocking(move || parser::collect_component_paths(&root, bulk)).await?;
     ensure_not_cancelled(cancel)?;
 
     if paths.is_empty() {
@@ -1092,7 +1099,11 @@ pub fn write_upload_file(root: &Path, relative: &str, bytes: &[u8]) -> anyhow::R
 }
 
 /// Extract a ZIP into `uploads/<stem>/` and return relative paths of component files.
-pub fn extract_zip_upload(root: &Path, archive_name: &str, bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+pub fn extract_zip_upload(
+    root: &Path,
+    archive_name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<Vec<String>> {
     use std::io::{Cursor, Read};
 
     let stem = Path::new(archive_name)
@@ -1103,8 +1114,8 @@ pub fn extract_zip_upload(root: &Path, archive_name: &str, bytes: &[u8]) -> anyh
     let base = format!("uploads/{stem}");
 
     let cursor = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| anyhow::anyhow!("invalid zip archive: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| anyhow::anyhow!("invalid zip archive: {e}"))?;
 
     let mut component_paths = Vec::new();
     for i in 0..archive.len() {

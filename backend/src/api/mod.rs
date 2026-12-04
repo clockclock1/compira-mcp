@@ -39,7 +39,9 @@ pub fn routes(state: AppState) -> Router {
         .route("/libraries", get(list_libraries).post(create_library))
         .route(
             "/libraries/{id}",
-            get(get_library).delete(delete_library).patch(update_library),
+            get(get_library)
+                .delete(delete_library)
+                .patch(update_library),
         )
         .route("/libraries/{id}/sync", post(sync_library))
         .route("/libraries/{id}/cancel", post(cancel_library_job))
@@ -47,9 +49,18 @@ pub fn routes(state: AppState) -> Router {
         .route("/libraries/{id}/fetch", post(fetch_components))
         .route("/libraries/{id}/components", get(list_components))
         .route("/ai/status", get(ai_status))
-        .route("/settings/llm", get(get_llm_settings).put(update_llm_settings))
-        .route("/settings/sync", get(get_sync_settings).put(update_sync_settings))
-        .route("/settings/auth", get(get_auth_settings).put(update_auth_settings))
+        .route(
+            "/settings/llm",
+            get(get_llm_settings).put(update_llm_settings),
+        )
+        .route(
+            "/settings/sync",
+            get(get_sync_settings).put(update_sync_settings),
+        )
+        .route(
+            "/settings/auth",
+            get(get_auth_settings).put(update_auth_settings),
+        )
         .route("/admin/storage/stats", get(storage_stats))
         .route("/admin/storage/cleanup", post(storage_cleanup))
         .route(
@@ -64,7 +75,10 @@ pub fn routes(state: AppState) -> Router {
         .route("/search/components", get(search_components))
         .route("/mcp/tools", get(list_mcp_tools))
         .route("/mcp/call", post(call_mcp_tool))
-        .route("/mcp/activity", get(list_mcp_activity).delete(clear_mcp_activity))
+        .route(
+            "/mcp/activity",
+            get(list_mcp_activity).delete(clear_mcp_activity),
+        )
         .route("/mcp/activity/stream", get(stream_mcp_activity))
         .route("/tasks", get(list_tasks))
         .route("/tasks/stream", get(stream_tasks))
@@ -104,9 +118,7 @@ async fn auth_middleware(
         }
     }
 
-    let api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok());
+    let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
 
     if let Some(key) = api_key {
         let valid = state.verify_key(key).await
@@ -447,7 +459,10 @@ async fn storage_cleanup(
                 );
                 let _ = state.db.log(
                     "info",
-                    &format!("Manual cleanup: {}", crate::storage::format_cleanup_summary(&r)),
+                    &format!(
+                        "Manual cleanup: {}",
+                        crate::storage::format_cleanup_summary(&r)
+                    ),
                     None,
                 );
             }
@@ -664,10 +679,7 @@ async fn upload_components(
     }
 }
 
-async fn get_library(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn get_library(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match state.db.get_library(&id) {
         Ok(Some(lib)) => Json(lib).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -764,10 +776,7 @@ async fn list_components(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(500).clamp(1, 10_000);
     let offset = q.offset.unwrap_or(0).max(0);
-    match state
-        .db
-        .list_components_by_library_page(&id, limit, offset)
-    {
+    match state.db.list_components_by_library_page(&id, limit, offset) {
         Ok((items, total)) => Json(serde_json::json!({
             "items": items,
             "total": total,
@@ -785,10 +794,7 @@ struct ListComponentsQuery {
     offset: Option<i64>,
 }
 
-async fn get_component(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn get_component(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match state.db.get_component(&id) {
         Ok(Some(c)) => Json(c).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -840,7 +846,10 @@ async fn search_components(
     Query(q): Query<SearchQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(20);
-    match state.db.search_components(&q.q, q.library_id.as_deref(), limit) {
+    match state
+        .db
+        .search_components(&q.q, q.library_id.as_deref(), limit)
+    {
         Ok(results) => Json(results).into_response(),
         Err(e) => err_response(e),
     }
@@ -862,16 +871,14 @@ async fn call_mcp_tool(
     State(state): State<AppState>,
     Json(req): Json<McpCallReq>,
 ) -> impl IntoResponse {
-    use std::time::Instant;
     use crate::mcp::activity::McpCaller;
+    use std::time::Instant;
 
     let caller = McpCaller::playground(
         auth.user.as_ref().map(|u| u.id.clone()),
         auth.user.as_ref().map(|u| u.username.clone()),
     );
-    let call_id = state
-        .mcp_activity
-        .begin(&req.tool, &req.arguments, &caller);
+    let call_id = state.mcp_activity.begin(&req.tool, &req.arguments, &caller);
     let started = Instant::now();
 
     match crate::tools_exec::execute_tool(&state.db, &req.tool, req.arguments).await {
@@ -962,10 +969,7 @@ async fn stream_mcp_activity(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn get_task(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn get_task(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match state.db.get_sync_task(&id) {
         Ok(Some(t)) => Json(t).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -1027,10 +1031,7 @@ struct LogQuery {
     limit: Option<i64>,
 }
 
-async fn list_logs(
-    State(state): State<AppState>,
-    Query(q): Query<LogQuery>,
-) -> impl IntoResponse {
+async fn list_logs(State(state): State<AppState>, Query(q): Query<LogQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(100);
     match state.db.list_logs(limit) {
         Ok(items) => Json(items).into_response(),

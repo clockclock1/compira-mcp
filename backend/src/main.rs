@@ -15,7 +15,9 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use compira_mcp::api;
-use compira_mcp::{hash_password, generate_api_key, AppState, Config, Database, TaskManager, create_mcp_service};
+use compira_mcp::{
+    create_mcp_service, generate_api_key, hash_password, AppState, Config, Database, TaskManager,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,12 +30,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env();
-    std::fs::create_dir_all(&config.data_dir).map_err(|e| {
-        anyhow::anyhow!("failed to create data dir {:?}: {e}", config.data_dir)
-    })?;
-    std::fs::create_dir_all(&config.repos_dir).map_err(|e| {
-        anyhow::anyhow!("failed to create repos dir {:?}: {e}", config.repos_dir)
-    })?;
+    std::fs::create_dir_all(&config.data_dir)
+        .map_err(|e| anyhow::anyhow!("failed to create data dir {:?}: {e}", config.data_dir))?;
+    std::fs::create_dir_all(&config.repos_dir)
+        .map_err(|e| anyhow::anyhow!("failed to create repos dir {:?}: {e}", config.repos_dir))?;
 
     let db = Database::open(&config.database_url)?;
     db.log("info", "CompiraMCP server starting", None)?;
@@ -82,17 +82,16 @@ async fn main() -> anyhow::Result<()> {
 
     let api_router = api::routes(state.clone());
 
-    let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            mcp_auth_middleware,
-        ));
+    let mcp_router =
+        Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                mcp_auth_middleware,
+            ));
 
     // API + MCP first; frontend is served at `/` and as SPA fallback (refresh-safe).
-    let mut app = Router::new()
-        .nest("/api", api_router)
-        .merge(mcp_router);
+    let mut app = Router::new().nest("/api", api_router).merge(mcp_router);
 
     if let Some(static_dir) = resolve_static_dir() {
         let index_file = static_dir.join("index.html");
@@ -112,9 +111,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let app = app
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+    let app = app.layer(cors).layer(TraceLayer::new_for_http());
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     tracing::info!("CompiraMCP listening on http://{addr}");
@@ -159,8 +156,7 @@ async fn main() -> anyhow::Result<()> {
                     Some(iso) => match iso.parse::<chrono::DateTime<chrono::Utc>>() {
                         Ok(t) => {
                             let elapsed = chrono::Utc::now().signed_duration_since(t);
-                            elapsed
-                                >= chrono::Duration::hours(schedule.interval_hours as i64)
+                            elapsed >= chrono::Duration::hours(schedule.interval_hours as i64)
                         }
                         Err(_) => true,
                     },
@@ -178,12 +174,11 @@ async fn main() -> anyhow::Result<()> {
                 {
                     Ok(Ok(r)) => {
                         let summary = compira_mcp::storage::format_cleanup_summary(&r);
-                        let _ = db_maint.record_cleanup_run(
-                            &compira_mcp::storage::now_rfc3339(),
-                            &summary,
-                        );
+                        let _ = db_maint
+                            .record_cleanup_run(&compira_mcp::storage::now_rfc3339(), &summary);
                         tracing::info!("Scheduled cleanup finished: {summary}");
-                        let _ = db_maint.log("info", &format!("Scheduled cleanup: {summary}"), None);
+                        let _ =
+                            db_maint.log("info", &format!("Scheduled cleanup: {summary}"), None);
                     }
                     Ok(Err(e)) => tracing::warn!("scheduled cleanup failed: {e}"),
                     Err(e) => tracing::warn!("scheduled cleanup join: {e}"),
@@ -228,10 +223,8 @@ async fn mcp_auth_middleware(
         }
         if let Some(admin) = &state.config.admin_api_key {
             if k == admin.as_str() {
-                let caller = compira_mcp::mcp::activity::McpCaller::mcp(
-                    None,
-                    Some("env-admin".into()),
-                );
+                let caller =
+                    compira_mcp::mcp::activity::McpCaller::mcp(None, Some("env-admin".into()));
                 return Ok(compira_mcp::mcp::activity::CURRENT_MCP_CALLER
                     .scope(caller, next.run(request))
                     .await);
@@ -278,7 +271,14 @@ fn resolve_static_dir() -> Option<std::path::PathBuf> {
             candidates.push(parent.join("static"));
             candidates.push(parent.join("frontend").join("dist"));
             // cargo run: target/debug/compira-mcp → ../../../frontend/dist
-            candidates.push(parent.join("..").join("..").join("..").join("frontend").join("dist"));
+            candidates.push(
+                parent
+                    .join("..")
+                    .join("..")
+                    .join("..")
+                    .join("frontend")
+                    .join("dist"),
+            );
         }
     }
 

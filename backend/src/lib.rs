@@ -1,22 +1,22 @@
-pub mod api;
 mod ai;
+pub mod api;
 mod auth;
 mod config;
 mod db;
 mod fetcher;
-pub mod mcp;
-mod parser;
 mod git;
 mod indexer;
+pub mod mcp;
+pub mod parser;
+mod state;
 pub mod storage;
 pub mod tasks;
-mod state;
 mod tools_exec;
 
 pub use auth::hash_password;
 pub use config::Config;
 pub use db::{generate_api_key, Database};
-pub use state::{AppState, AuthUser};
 pub use mcp::create_mcp_service;
+pub use state::{AppState, AuthUser};
 pub use tasks::TaskManager;
 pub use tools_exec::{execute_tool, list_tool_names, tool_schemas};

@@ -1,5 +1,5 @@
-use regex::Regex;
 use rayon::prelude::*;
+use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
@@ -29,9 +29,8 @@ const COMPONENT_EXTENSIONS: &[&str] = &[
     "vue", "uvue", "tsx", "jsx", "ts", "js", "svelte", "astro", "dart", "wxml", "html",
 ];
 /// Whole-repo bulk scan: UI-ish files only (avoids indexing every util .ts/.js).
-const BULK_COMPONENT_EXTENSIONS: &[&str] = &[
-    "vue", "uvue", "tsx", "jsx", "svelte", "astro", "wxml",
-];
+const BULK_COMPONENT_EXTENSIONS: &[&str] =
+    &["vue", "uvue", "tsx", "jsx", "svelte", "astro", "wxml"];
 /// Angular / Lit / Flutter-style entry files that should be included in bulk scans.
 fn is_bulk_named_component(path: &Path) -> bool {
     let name = path
@@ -73,6 +72,40 @@ pub fn is_component_extension(ext: &str) -> bool {
 
 /// Whether a repo-relative path looks like a component file (for git incremental filters).
 pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
+    let normalized = rel.replace('\\', "/");
+    let lowered = normalized.to_ascii_lowercase();
+
+    const NON_COMPONENT_DIRS: &[&str] = &[
+        "/node_modules/",
+        "/demo/",
+        "/demos/",
+        "/docs/",
+        "/doc/",
+        "/test/",
+        "/tests/",
+        "/example/",
+        "/examples/",
+        "/playground/",
+        "/scripts/",
+        "/icons/",
+        "/styles/",
+        "/theme/",
+        "/locales/",
+        "/i18n/",
+        "/utils/",
+        "/types/",
+        "/design/",
+        "/tokens/",
+    ];
+    if NON_COMPONENT_DIRS.iter().any(|dir| lowered.contains(dir))
+        || lowered.contains("/__")
+        || lowered.contains(".min.")
+        || lowered.contains(".stories.")
+        || lowered.contains(".d.")
+    {
+        return false;
+    }
+
     let path = Path::new(rel);
     let ext = path
         .extension()
@@ -84,6 +117,18 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
     } else {
         is_component_extension(&ext) || is_bulk_named_component(path)
     }
+}
+
+fn extract_template(source: &str) -> Option<String> {
+    rx(r"(?s)<template\b[^>]*>(.*?)</template>")
+        .ok()?
+        .captures(source)
+        .map(|cap| cap[1].to_string())
+        .or_else(|| {
+            let start = source.find("<template")?;
+            let body_start = source[start..].find('>')? + start + 1;
+            Some(source[body_start..].to_string())
+        })
 }
 
 fn is_bulk_component_extension(ext: &str) -> bool {
@@ -111,10 +156,7 @@ pub fn parse_component_file(
 
     // Skip non-component scripts that slipped into explicit .ts/.js uploads/scans.
     if matches!(ext.as_str(), "ts" | "js" | "html")
-        && matches!(
-            framework.as_str(),
-            "js" | "unknown"
-        )
+        && matches!(framework.as_str(), "js" | "unknown")
         && !looks_like_generic_component(&path, &primary)
     {
         anyhow::bail!("not a component entry: {relative_path}");
@@ -124,7 +166,10 @@ pub fn parse_component_file(
     let source = if companions.is_empty() {
         primary.clone()
     } else {
-        let mut bundled = format!("// ===== {} =====\n{primary}\n", path.file_name().and_then(|s| s.to_str()).unwrap_or("main"));
+        let mut bundled = format!(
+            "// ===== {} =====\n{primary}\n",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("main")
+        );
         for (name, body) in &companions {
             bundled.push_str(&format!("\n// ===== {name} =====\n{body}\n"));
         }
@@ -258,15 +303,18 @@ fn looks_like_generic_component(path: &Path, source: &str) -> bool {
         return true;
     }
     let lower = source.to_lowercase();
-    lower.contains("export default")
+    if lower.contains("export default")
         || lower.contains("customelements.define")
         || lower.contains("@component")
         || lower.contains("definecomponent")
         || lower.contains("litelement")
         || lower.contains("createelement")
-        || rx(r"(?m)^export\s+(function|const|class)\s+[A-Z]")
-            .ok()
-            .is_some_and(|re| re.is_match(source))
+    {
+        return true;
+    }
+    rx(r"\bexport\s+(?:default\s+)?(?:function|const|class)\s+[A-Z]")
+        .ok()
+        .is_some_and(|re| re.is_match(source))
 }
 
 fn load_companions(root: &Path, path: &Path, framework: &str) -> Vec<(String, String)> {
@@ -409,7 +457,9 @@ fn parse_astro_component(source: &str, file_path: &str) -> ParsedComponent {
 fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
     let mut props = Vec::new();
     let mut events = Vec::new();
-    if let Ok(re) = rx(r"@Input\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
+    if let Ok(re) =
+        rx(r"@Input\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]")
+    {
         for name in capture_all(&re, source) {
             props.push(PropDef {
                 name,
@@ -431,7 +481,9 @@ fn parse_angular_component(source: &str, file_path: &str) -> ParsedComponent {
             });
         }
     }
-    if let Ok(re) = rx(r"@Output\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]") {
+    if let Ok(re) =
+        rx(r"@Output\s*(?:\([^)]*\))?\s*(?:public|private|protected|readonly)?\s*(\w+)\s*[:=]")
+    {
         for name in capture_all(&re, source) {
             events.push(EventDef {
                 name,
@@ -473,7 +525,10 @@ fn parse_miniprogram_component(
             let block = &caps[1];
             if let Ok(re2) = rx(r"(?m)^\s*(\w+)\s*:") {
                 for name in capture_all(&re2, block) {
-                    if !matches!(name.as_str(), "type" | "value" | "observer" | "optionalTypes") {
+                    if !matches!(
+                        name.as_str(),
+                        "type" | "value" | "observer" | "optionalTypes"
+                    ) {
                         props.push(PropDef {
                             name,
                             r#type: None,
@@ -497,9 +552,16 @@ fn parse_miniprogram_component(
 }
 
 fn parse_flutter_component(source: &str, file_path: &str) -> ParsedComponent {
-    let name = if let Ok(re) = rx(r"class\s+(\w+)\s+extends\s+StatelessWidget|class\s+(\w+)\s+extends\s+StatefulWidget|class\s+(\w+)\s+extends\s+Widget") {
+    let name = if let Ok(re) = rx(
+        r"class\s+(\w+)\s+extends\s+StatelessWidget|class\s+(\w+)\s+extends\s+StatefulWidget|class\s+(\w+)\s+extends\s+Widget",
+    ) {
         re.captures(source)
-            .and_then(|c| c.get(1).or(c.get(2)).or(c.get(3)).map(|m| m.as_str().to_string()))
+            .and_then(|c| {
+                c.get(1)
+                    .or(c.get(2))
+                    .or(c.get(3))
+                    .map(|m| m.as_str().to_string())
+            })
             .unwrap_or_else(|| extract_component_name(source, file_path))
     } else {
         extract_component_name(source, file_path)
@@ -541,7 +603,9 @@ fn parse_lit_or_wc_component(source: &str, file_path: &str, framework: &str) -> 
             });
         }
     }
-    if let Ok(re) = rx(r#"static\s+(?:get\s+)?properties\s*\(\s*\)\s*\{|static\s+properties\s*=\s*\{"#) {
+    if let Ok(re) =
+        rx(r#"static\s+(?:get\s+)?properties\s*\(\s*\)\s*\{|static\s+properties\s*=\s*\{"#)
+    {
         if re.is_match(source) {
             if let Some(block) = extract_balanced_block(source, "properties", "}") {
                 if let Ok(re2) = rx(r"(?m)^\s*(\w+)\s*:") {
@@ -616,6 +680,9 @@ pub fn collect_component_paths(root: &Path, bulk: bool) -> Vec<String> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        if !is_component_rel_path(&rel, bulk) {
+            continue;
+        }
         paths.push(rel);
     }
     paths
@@ -737,26 +804,80 @@ fn extract_script(source: &str) -> String {
 }
 
 fn extract_component_name(script: &str, file_path: &str) -> String {
-    if let Some(caps) = rx(r#"name\s*:\s*['"]([^'"]+)['"]"#)
+    if let Some(caps) = rx(r#"\bname\s*:\s*['\"]([^'\"]+)['\"]"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
-        return caps[1].to_string();
+        let name = caps[1].trim();
+        if is_useful_component_name(name) {
+            return name.to_string();
+        }
     }
-    if let Some(caps) = rx(r#"defineOptions\s*\(\s*\{\s*name\s*:\s*['"]([^'"]+)['"]"#)
+    if let Some(caps) = rx(r#"\bdefineOptions\s*\(\s*\{\s*name\s*:\s*['\"]([^'\"]+)['\"]"#)
         .ok()
         .and_then(|re| re.captures(script))
     {
-        return caps[1].to_string();
+        let name = caps[1].trim();
+        if is_useful_component_name(name) {
+            return name.to_string();
+        }
     }
-    if let Some(caps) = rx(r"export\s+class\s+(\w+)")
+    if let Some(caps) = rx(r"\bexport\s+(?:default\s+)?class\s+(\w+)")
         .ok()
         .and_then(|re| re.captures(script))
     {
-        return caps[1].to_string();
+        let name = caps[1].trim();
+        if is_useful_component_name(name) {
+            return name.to_string();
+        }
     }
 
-    clean_component_stem(file_path)
+    let stem = clean_component_stem(file_path);
+    if is_useful_component_name(&stem) {
+        return stem;
+    }
+
+    // A file named `index.*` is a common barrel/entry name. When the declared
+    // name is also a placeholder, prefer a meaningful parent directory while
+    // retaining a deterministic fallback derived from the file stem.
+    if let Some(parent) = Path::new(file_path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|name| is_useful_component_name(name))
+    {
+        return parent.to_string();
+    }
+
+    let fallback = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect::<String>();
+    if !fallback.is_empty() && fallback != stem {
+        return fallback;
+    }
+
+    "Unknown".to_string()
+}
+
+fn is_useful_component_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "Unknown"
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("index")
+        || trimmed.eq_ignore_ascii_case("main")
+        || trimmed.starts_with('_')
+        || trimmed.contains("${")
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+    {
+        return false;
+    }
+    !trimmed.chars().all(|c| c.is_ascii_digit())
+        && trimmed
+            .chars()
+            .any(|c| c.is_alphabetic() || c.is_ascii_digit())
 }
 
 fn clean_component_stem(file_path: &str) -> String {
@@ -764,9 +885,24 @@ fn clean_component_stem(file_path: &str) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown");
-    stem.trim_end_matches(".component")
-        .trim_end_matches(".element")
-        .trim_end_matches(".widget")
+    let mut stem = stem.trim();
+    for suffix in [
+        ".component",
+        ".element",
+        ".widget",
+        ".vue",
+        ".tsx",
+        ".jsx",
+        ".svelte",
+        ".astro",
+        ".wxml",
+        ".dart",
+    ] {
+        if let Some(trimmed) = stem.strip_suffix(suffix) {
+            stem = trimmed;
+        }
+    }
+    stem.trim_matches(|c: char| c == '_' || c == '-' || c == '.')
         .to_string()
 }
 
@@ -918,6 +1054,66 @@ fn apply_jsdoc_events(script: &str, mut events: Vec<EventDef>) -> Vec<EventDef> 
     events
 }
 
+fn extract_slots(source: &str) -> Vec<SlotDef> {
+    let mut slots = Vec::new();
+
+    if let Some(template) = extract_template(source) {
+        if let Ok(re) = rx(r#"<slot\b[^>]*\bname\s*=\s*['\"]([^'\"]+)['\"]"#) {
+            for name in capture_all(&re, &template) {
+                slots.push(SlotDef {
+                    name,
+                    description: None,
+                });
+            }
+        }
+        if let Ok(re) = rx(r#"<slot\b[^>]*\bname\s*=\s*\{[^}]*['\"]([^'\"]+)['\"]"#) {
+            for name in capture_all(&re, &template) {
+                slots.push(SlotDef {
+                    name,
+                    description: None,
+                });
+            }
+        }
+        if let Ok(re) = rx(r#"#(\w+)\s*=\s*"#) {
+            for name in capture_all(&re, &template) {
+                if name != "default" {
+                    slots.push(SlotDef {
+                        name,
+                        description: Some("scoped slot".into()),
+                    });
+                }
+            }
+        }
+        if let Ok(re) = rx(r#"#(\w+)\s*=\s*\{([^}]+)\}"#) {
+            for cap in re.captures_iter(&template) {
+                let name = cap[1].to_string();
+                let props_desc = cap[2].trim().to_string();
+                if let Some(s) = slots.iter_mut().find(|s| s.name == name) {
+                    s.description = Some(format!("scoped: {props_desc}"));
+                } else {
+                    slots.push(SlotDef {
+                        name,
+                        description: Some(format!("scoped: {props_desc}")),
+                    });
+                }
+            }
+        }
+        let has_bare_slot = rx(r"<slot\b(?![^>]*\bname\s*=)[^>]*>")
+            .ok()
+            .is_some_and(|re| re.is_match(&template))
+            || rx(r"<slot\s*/>")
+                .ok()
+                .is_some_and(|re| re.is_match(&template));
+        if has_bare_slot && !slots.iter().any(|slot| slot.name == "default") {
+            slots.push(SlotDef {
+                name: "default".into(),
+                description: Some("Default slot".into()),
+            });
+        }
+    }
+
+    dedupe_slots(slots)
+}
 
 fn extract_events(script: &str) -> Vec<EventDef> {
     let mut events = Vec::new();
@@ -951,58 +1147,6 @@ fn extract_events(script: &str) -> Vec<EventDef> {
     }
 
     dedupe_events(events)
-}
-
-fn extract_slots(source: &str) -> Vec<SlotDef> {
-    let mut slots = vec![SlotDef {
-        name: "default".into(),
-        description: Some("Default slot".into()),
-    }];
-
-    if let Some(template) = extract_template(source) {
-        if let Ok(re) = rx(r#"<slot\s+name\s*=\s*['"]([^'"]+)['"]"#) {
-            for name in capture_all(&re, &template) {
-                slots.push(SlotDef {
-                    name,
-                    description: None,
-                });
-            }
-        }
-        if let Ok(re) = rx(r#"#(\w+)\s*=\s*"#) {
-            for name in capture_all(&re, &template) {
-                if name != "default" {
-                    slots.push(SlotDef {
-                        name,
-                        description: Some("scoped slot".into()),
-                    });
-                }
-            }
-        }
-        // slot props: #header="{ title }"
-        if let Ok(re) = rx(r#"#(\w+)\s*=\s*\{([^}]+)\}"#) {
-            for cap in re.captures_iter(&template) {
-                let name = cap[1].to_string();
-                let props_desc = cap[2].trim().to_string();
-                if let Some(s) = slots.iter_mut().find(|s| s.name == name) {
-                    s.description = Some(format!("scoped: {props_desc}"));
-                } else {
-                    slots.push(SlotDef {
-                        name,
-                        description: Some(format!("scoped: {props_desc}")),
-                    });
-                }
-            }
-        }
-    }
-
-    dedupe_slots(slots)
-}
-
-fn extract_template(source: &str) -> Option<String> {
-    rx(r"(?s)<template[^>]*>(.*)</template>")
-        .ok()?
-        .captures(source)
-        .map(|c| c[1].to_string())
 }
 
 fn extract_balanced_block(source: &str, start: &str, end: &str) -> Option<String> {
@@ -1053,9 +1197,7 @@ fn parse_ts_interface_props(block: &str) -> Vec<PropDef> {
 fn parse_object_props_detailed(block: &str) -> Vec<PropDef> {
     let mut props = Vec::new();
     // name: { type: X, default: Y, required: true }
-    if let Ok(re) = rx(
-        r"(?s)(\w+)\s*:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}",
-    ) {
+    if let Ok(re) = rx(r"(?s)(\w+)\s*:\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}") {
         for cap in re.captures_iter(block) {
             let name = cap[1].to_string();
             if ["type", "default", "required", "validator"].contains(&name.as_str()) {
@@ -1118,15 +1260,34 @@ fn parse_array_props(block: &str) -> Vec<PropDef> {
 }
 
 fn dedupe_props(mut props: Vec<PropDef>) -> Vec<PropDef> {
-    props.sort_by(|a, b| a.name.cmp(&b.name));
+    props.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| prop_completeness(b).cmp(&prop_completeness(a)))
+    });
     props.dedup_by(|a, b| a.name == b.name);
     props
 }
 
+fn prop_completeness(prop: &PropDef) -> u8 {
+    u8::from(prop.r#type.is_some())
+        + u8::from(prop.default.is_some())
+        + u8::from(prop.required)
+        + u8::from(prop.description.is_some())
+}
+
 fn dedupe_events(mut events: Vec<EventDef>) -> Vec<EventDef> {
-    events.sort_by(|a, b| a.name.cmp(&b.name));
+    events.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| event_completeness(b).cmp(&event_completeness(a)))
+    });
     events.dedup_by(|a, b| a.name == b.name);
     events
+}
+
+fn event_completeness(event: &EventDef) -> u8 {
+    u8::from(event.payload.is_some()) + u8::from(event.description.is_some())
 }
 
 fn dedupe_slots(mut slots: Vec<SlotDef>) -> Vec<SlotDef> {
@@ -1137,7 +1298,10 @@ fn dedupe_slots(mut slots: Vec<SlotDef>) -> Vec<SlotDef> {
 
 fn find_docs(component_path: &Path) -> String {
     let dir = component_path.parent().unwrap_or(component_path);
-    let stem = component_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = component_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
 
     let candidates = [
         dir.join(format!("{stem}.md")),

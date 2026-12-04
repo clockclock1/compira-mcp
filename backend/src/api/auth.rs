@@ -76,14 +76,15 @@ pub async fn login(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let auth_cfg = state
-        .db
-        .get_auth_settings(state.config.as_ref())
-        .unwrap_or(crate::db::AuthSettings {
-            session_ttl_hours: state.config.session_ttl_hours,
-            remember_me_ttl_hours: state.config.remember_me_ttl_hours,
-            sliding: state.config.session_sliding,
-        });
+    let auth_cfg =
+        state
+            .db
+            .get_auth_settings(state.config.as_ref())
+            .unwrap_or(crate::db::AuthSettings {
+                session_ttl_hours: state.config.session_ttl_hours,
+                remember_me_ttl_hours: state.config.remember_me_ttl_hours,
+                sliding: state.config.session_sliding,
+            });
 
     let ttl_hours = if req.remember_me {
         auth_cfg.remember_me_ttl_hours
@@ -148,7 +149,12 @@ pub async fn update_account(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    if let Some(username) = req.username.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(username) = req
+        .username
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if username.len() < 3 {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -231,12 +237,10 @@ pub async fn create_user(
     }
 
     let hash = hash_password(&req.password).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match state.db.create_user(
-        &req.username,
-        &hash,
-        &req.role,
-        req.display_name.as_deref(),
-    ) {
+    match state
+        .db
+        .create_user(&req.username, &hash, &req.role, req.display_name.as_deref())
+    {
         Ok(user) => Ok((StatusCode::CREATED, Json(user))),
         Err(e) if e.to_string().contains("UNIQUE") => Err(StatusCode::CONFLICT),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
