@@ -1,6 +1,6 @@
 [package]
 name = "compira-mcp"
-version = "0.1.0"
+version = "1.0.15"
 edition = "2021"
 description = "Remote frontend component library MCP service"
 license = "Apache-2.0"
