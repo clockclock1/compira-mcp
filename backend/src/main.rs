@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::{
     extract::State,
@@ -70,9 +71,13 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("Save this key — it will not be shown again.");
     }
 
-    let tasks = TaskManager::new(db.clone(), config.clone());
-    let state = AppState::new(db.clone(), tasks, config.clone());
+    let tasks = Arc::new(TaskManager::new(db.clone(), config.clone()));
+    if let Err(e) = tasks.recover_orphaned_tasks() {
+        tracing::error!("Failed to recover orphaned tasks: {e}");
+    }
+    tasks.clone().start_watchdog();
 
+    let state = AppState::new(db.clone(), tasks, config.clone());
     let mcp_service = create_mcp_service(db.clone(), state.mcp_activity.clone());
 
     let cors = CorsLayer::new()

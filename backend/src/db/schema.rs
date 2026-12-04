@@ -84,12 +84,13 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE TABLE IF NOT EXISTS sync_tasks (
             id TEXT PRIMARY KEY,
-            library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+            library_id TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             progress INTEGER NOT NULL DEFAULT 0,
             message TEXT NOT NULL DEFAULT '',
             started_at TEXT NOT NULL,
-            finished_at TEXT
+            finished_at TEXT,
+            heartbeat_at TEXT
         );
 
         CREATE TABLE IF NOT EXISTS app_logs (
@@ -136,24 +137,66 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         [],
     );
     let _ = conn.execute("ALTER TABLE sync_tasks ADD COLUMN mode TEXT", []);
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS app_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-        );",
-    );
+    let _ = conn.execute("ALTER TABLE sync_tasks ADD COLUMN heartbeat_at TEXT", []);
 
+    // Old databases created sync_tasks.library_id as a foreign key with
+    // ON DELETE CASCADE. That erased task history when a library was removed.
+    // SQLite cannot drop a constraint, so rebuild the table once when detected.
+    if sync_tasks_has_library_fk(conn)? {
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = OFF;
+            BEGIN;
+            CREATE TABLE sync_tasks_rebuilt (
+                id TEXT PRIMARY KEY,
+                library_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                progress INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                heartbeat_at TEXT,
+                processed INTEGER,
+                total INTEGER,
+                component_count INTEGER,
+                mode TEXT
+            );
+            INSERT INTO sync_tasks_rebuilt (
+                id, library_id, status, progress, message, started_at,
+                finished_at, heartbeat_at, processed, total, component_count, mode
+            )
+            SELECT
+                id, library_id, status, progress, message, started_at,
+                finished_at, heartbeat_at, processed, total, component_count, mode
+            FROM sync_tasks;
+            DROP TABLE sync_tasks;
+            ALTER TABLE sync_tasks_rebuilt RENAME TO sync_tasks;
+            COMMIT;
+            PRAGMA foreign_keys = ON;
+            ",
+        )?;
+    }
     let _ = conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_components_library ON components(library_id);
         CREATE INDEX IF NOT EXISTS idx_components_library_name ON components(library_id, name);
         CREATE INDEX IF NOT EXISTS idx_sync_tasks_library ON sync_tasks(library_id);
         CREATE INDEX IF NOT EXISTS idx_sync_tasks_status ON sync_tasks(status);
+        CREATE INDEX IF NOT EXISTS idx_sync_tasks_heartbeat ON sync_tasks(status, heartbeat_at);
         CREATE INDEX IF NOT EXISTS idx_component_examples_cid ON component_examples(component_id);
         CREATE INDEX IF NOT EXISTS idx_app_logs_created ON app_logs(created_at);
         ",
     );
 
     Ok(())
+}
+fn sync_tasks_has_library_fk(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_list(sync_tasks)")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(2))?;
+    for table in rows {
+        if table?.eq_ignore_ascii_case("libraries") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

@@ -126,9 +126,16 @@ pub async fn sync_library(
 
     let repo_url = repo_url.to_string();
     let branch = branch.to_string();
+    let preferred_branch = branch.clone();
     let local_path_buf = local_path.to_path_buf();
-    tokio::task::spawn_blocking(move || git::clone_or_pull(&repo_url, &branch, &local_path_buf))
-        .await??;
+    let used_branch = tokio::task::spawn_blocking(move || {
+        git::clone_or_pull_try_branches(&repo_url, &preferred_branch, &local_path_buf)
+    })
+    .await??;
+    ensure_not_cancelled(cancel)?;
+    if used_branch != branch {
+        let _ = db.update_library_branch(library_id, &used_branch);
+    }
     ensure_not_cancelled(cancel)?;
 
     let head = {

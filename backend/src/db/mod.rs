@@ -7,7 +7,7 @@ pub use schema::init_schema;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -19,6 +19,10 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn test_connection(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     pub fn open(path: &str) -> anyhow::Result<Self> {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
@@ -149,6 +153,29 @@ impl Database {
             last_synced_at: None,
             created_at: now,
         })
+    }
+    pub fn library_exists(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT 1 FROM libraries WHERE id = ?1", [id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn list_library_ids(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM libraries")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn mark_library_failed(&self, id: &str, message: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE libraries SET status = 'failed', last_error = ?1 WHERE id = ?2",
+            rusqlite::params![message, id],
+        )?;
+        Ok(())
     }
 
     fn map_library_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Library> {
@@ -327,11 +354,27 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_library_branch(&self, id: &str, branch: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE libraries SET branch = ?1 WHERE id = ?2",
+            params![branch, id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_library(&self, id: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM components_fts WHERE library_id = ?1", [id])?;
+        conn.execute("DELETE FROM components WHERE library_id = ?1", [id])?;
         conn.execute("DELETE FROM libraries WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Permanently remove a finished task record.
+    pub fn delete_sync_task(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM sync_tasks WHERE id = ?1", [id])? > 0)
     }
 
     pub fn upsert_component(&self, component: &Component, source: &str) -> anyhow::Result<()> {
@@ -998,8 +1041,8 @@ impl Database {
         let now = Utc::now();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO sync_tasks (id, library_id, status, progress, message, started_at)
-             VALUES (?1, ?2, 'pending', 0, 'Waiting for job slot...', ?3)",
+            "INSERT INTO sync_tasks (id, library_id, status, progress, message, started_at, heartbeat_at)
+             VALUES (?1, ?2, 'pending', 0, 'Waiting for job slot...', ?3, ?3)",
             params![id, library_id, now.to_rfc3339()],
         )?;
         let task = SyncTask {
@@ -1012,6 +1055,7 @@ impl Database {
             total: None,
             component_count: None,
             mode: None,
+            heartbeat_at: Some(now),
             started_at: now,
             finished_at: None,
         };
@@ -1059,8 +1103,9 @@ impl Database {
                         processed = COALESCE(?5, processed),
                         total = COALESCE(?6, total),
                         component_count = COALESCE(?7, component_count),
-                        mode = COALESCE(?8, mode)
-                     WHERE id = ?9",
+                        mode = COALESCE(?8, mode),
+                        heartbeat_at = ?9
+                     WHERE id = ?10",
                     params![
                         progress,
                         message,
@@ -1070,6 +1115,7 @@ impl Database {
                         total,
                         component_count,
                         mode,
+                        Utc::now().to_rfc3339(),
                         id
                     ],
                 )?;
@@ -1081,8 +1127,9 @@ impl Database {
                         processed = COALESCE(?3, processed),
                         total = COALESCE(?4, total),
                         component_count = COALESCE(?5, component_count),
-                        mode = COALESCE(?6, mode)
-                     WHERE id = ?7",
+                        mode = COALESCE(?6, mode),
+                        heartbeat_at = ?7
+                     WHERE id = ?8",
                     params![
                         progress,
                         message,
@@ -1090,6 +1137,7 @@ impl Database {
                         total,
                         component_count,
                         mode,
+                        Utc::now().to_rfc3339(),
                         id
                     ],
                 )?;
@@ -1102,29 +1150,69 @@ impl Database {
         Ok(task)
     }
 
-    /// Mark pending/running tasks for a library as cancelled. Returns how many rows changed.
-    pub fn cancel_library_tasks(&self, library_id: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "UPDATE sync_tasks
-             SET status = 'cancelled',
-                 message = COALESCE(message, '') || CASE WHEN message IS NULL OR message = '' THEN 'Cancelled by user' ELSE ' · Cancelled by user' END,
-                 finished_at = COALESCE(finished_at, ?1),
-                 progress = CASE WHEN progress < 1 THEN 1 ELSE progress END
-             WHERE library_id = ?2 AND status IN ('pending', 'running')",
-            params![Utc::now().to_rfc3339(), library_id],
-        )?;
-        drop(conn);
-        if n > 0 {
-            if let Ok(tasks) = self.list_sync_tasks(Some(library_id)) {
-                for t in tasks.into_iter().take(5) {
-                    if t.status == "cancelled" {
-                        self.publish_task(&t);
-                    }
-                }
+    fn cancel_tasks_with_sql<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> anyhow::Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let task_ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(&format!("SELECT id FROM sync_tasks WHERE {sql}"))?;
+            let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
+            let ids: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders = vec!["?"; ids.len()].join(",");
+            conn.execute(
+                &format!(
+                    "UPDATE sync_tasks SET
+                         status = 'cancelled',
+                         message = CASE WHEN message IS NULL OR message = '' THEN 'Cancelled by user' ELSE message || ' · Cancelled by user' END,
+                         finished_at = COALESCE(finished_at, ?1),
+                         progress = CASE WHEN progress < 1 THEN 1 ELSE progress END
+                     WHERE id IN ({placeholders})"
+                ),
+                rusqlite::params_from_iter(std::iter::once(&now).chain(ids.iter())),
+            )?;
+            ids
+        };
+        let count = task_ids.len();
+        for id in &task_ids {
+            if let Some(task) = self.get_sync_task(id)? {
+                self.publish_task(&task);
             }
         }
-        Ok(n)
+        Ok(count)
+    }
+
+    /// Mark pending/running tasks for a library as cancelled. Returns how many rows changed.
+    pub fn cancel_library_tasks(&self, library_id: &str) -> anyhow::Result<usize> {
+        self.cancel_tasks_with_sql(
+            "library_id = ?1 AND status IN ('pending', 'running')",
+            rusqlite::params![library_id],
+        )
+    }
+
+    /// Mark a single active task as cancelled.
+    pub fn cancel_sync_task(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.cancel_tasks_with_sql(
+            "id = ?1 AND status IN ('pending', 'running')",
+            rusqlite::params![id],
+        )? > 0)
+    }
+
+    /// Cancel all pending tasks (optionally restricted to a library).
+    pub fn cancel_pending_tasks(&self, library_id: Option<&str>) -> anyhow::Result<usize> {
+        if let Some(library_id) = library_id {
+            self.cancel_tasks_with_sql(
+                "library_id = ?1 AND status = 'pending'",
+                rusqlite::params![library_id],
+            )
+        } else {
+            self.cancel_tasks_with_sql("status = 'pending'", rusqlite::params![])
+        }
     }
 
     fn map_sync_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
@@ -1145,14 +1233,16 @@ impl Database {
             total: row.get(8)?,
             component_count: row.get(9)?,
             mode: row.get(10)?,
+            heartbeat_at: row
+                .get::<_, Option<String>>(11)?
+                .and_then(|s| s.parse().ok()),
         })
     }
-
     pub fn get_sync_task(&self, id: &str) -> anyhow::Result<Option<SyncTask>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, library_id, status, progress, message, started_at, finished_at,
-                    processed, total, component_count, mode
+                    processed, total, component_count, mode, heartbeat_at
              FROM sync_tasks WHERE id = ?1",
             [id],
             Self::map_sync_task_row,
@@ -1161,32 +1251,105 @@ impl Database {
         .map_err(Into::into)
     }
 
-    pub fn list_sync_tasks(&self, library_id: Option<&str>) -> anyhow::Result<Vec<SyncTask>> {
-        let conn = self.conn.lock().unwrap();
-        let (sql, param): (&str, Option<String>) = if let Some(lid) = library_id {
-            (
-                "SELECT id, library_id, status, progress, message, started_at, finished_at,
-                        processed, total, component_count, mode
-                 FROM sync_tasks WHERE library_id = ?1 ORDER BY started_at DESC LIMIT 50",
-                Some(lid.to_string()),
-            )
-        } else {
-            (
-                "SELECT id, library_id, status, progress, message, started_at, finished_at,
-                        processed, total, component_count, mode
-                 FROM sync_tasks ORDER BY started_at DESC LIMIT 50",
-                None,
-            )
-        };
-
-        let mut stmt = conn.prepare(sql)?;
-        if let Some(p) = param {
-            let rows = stmt.query_map([p], Self::map_sync_task_row)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
-        } else {
-            let rows = stmt.query_map([], Self::map_sync_task_row)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+    pub fn list_sync_tasks(
+        &self,
+        library_id: Option<&str>,
+        status: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<SyncTask>> {
+        let mut sql = String::from(
+            "SELECT id, library_id, status, progress, message, started_at, finished_at,
+                    processed, total, component_count, mode, heartbeat_at
+             FROM sync_tasks WHERE 1 = 1",
+        );
+        let mut params: Vec<String> = Vec::new();
+        if let Some(library_id) = library_id {
+            sql.push_str(" AND library_id = ?");
+            params.push(library_id.to_string());
         }
+        if let Some(status) = status {
+            sql.push_str(" AND status = ?");
+            params.push(status.to_string());
+        }
+        sql.push_str(&format!(
+            " ORDER BY started_at DESC LIMIT {}",
+            limit.clamp(1, 500)
+        ));
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter()),
+            Self::map_sync_task_row,
+        )?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Update a task's heartbeat. Used by running jobs and the watchdog.
+    pub fn heartbeat_sync_task(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sync_tasks SET heartbeat_at = ?1 WHERE id = ?2",
+            rusqlite::params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Mark stale running/pending tasks as failed so their slots are released.
+    /// Pending tasks are only reclaimed after a longer grace period because they
+    /// legitimately wait behind other jobs.
+    pub fn reap_stale_sync_tasks(
+        &self,
+        running_after_secs: i64,
+        pending_after_secs: i64,
+    ) -> anyhow::Result<Vec<SyncTask>> {
+        let now = Utc::now();
+        let running_cutoff = (now - chrono::Duration::seconds(running_after_secs)).to_rfc3339();
+        let pending_cutoff = (now - chrono::Duration::seconds(pending_after_secs)).to_rfc3339();
+        let mut ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let rows: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM sync_tasks
+                     WHERE (status = 'running' AND COALESCE(heartbeat_at, started_at) < ?1)
+                        OR (status = 'pending' AND started_at < ?2)",
+                )?;
+                let mapped = stmt
+                    .query_map(rusqlite::params![running_cutoff, pending_cutoff], |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                mapped.filter_map(Result::ok).collect()
+            };
+            rows
+        };
+        ids.sort();
+        ids.dedup();
+
+        let mut reaped = Vec::new();
+        for id in ids {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_tasks SET
+                     status = 'failed',
+                     message = 'Task timed out; worker may have exited unexpectedly',
+                     finished_at = ?1,
+                     progress = CASE WHEN progress < 1 THEN 1 ELSE progress END
+                 WHERE id = ?2 AND status IN ('running', 'pending')",
+                rusqlite::params![now.to_rfc3339(), id],
+            )?;
+            drop(conn);
+            if let Some(task) = self.get_sync_task(&id)? {
+                if task.status == "failed" {
+                    self.publish_task(&task);
+                    reaped.push(task);
+                }
+            }
+        }
+        Ok(reaped)
+    }
+
+    pub fn list_active_sync_tasks(&self) -> anyhow::Result<Vec<SyncTask>> {
+        self.list_sync_tasks(None, Some("running"), 100)
     }
 
     pub fn stats(&self) -> anyhow::Result<serde_json::Value> {

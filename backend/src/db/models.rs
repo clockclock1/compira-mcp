@@ -113,6 +113,8 @@ pub struct SyncTask {
     /// full | incremental
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub heartbeat_at: Option<DateTime<Utc>>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }

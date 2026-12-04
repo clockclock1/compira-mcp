@@ -433,6 +433,21 @@ export const api = {
     list: (libraryId?: string) =>
       request<SyncTask[]>(`/tasks${libraryId ? `?library_id=${libraryId}` : ""}`),
     get: (id: string) => request<SyncTask>(`/tasks/${id}`),
+    cancel: (id: string) =>
+      request<void>(`/tasks/${id}/cancel`, { method: "POST" }),
+    delete: (id: string) => request<void>(`/tasks/${id}`, { method: "DELETE" }),
+    queue: () =>
+      request<{
+        max_jobs: number;
+        active_jobs: number;
+        queued: number;
+        running: number;
+        completed: number;
+        failed: number;
+        cancelled: number;
+      }>("/tasks/queue"),
+    cancelAll: () =>
+      request<{ cancelled: number }>("/sync/cancel", { method: "POST" }),
   },
   apiKeys: {
     list: () => request<ApiKey[]>("/api-keys"),

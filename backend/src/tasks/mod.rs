@@ -1,98 +1,150 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::db::Database;
+use crate::db::{Database, SyncTask};
 use crate::indexer::{self, is_cancelled};
 
 pub fn library_local_path(repos_dir: &std::path::Path, library_id: &str) -> PathBuf {
     repos_dir.join(library_id)
 }
+/// How often a running job refreshes `sync_tasks.heartbeat_at`.
+const HEARTBEAT_INTERVAL_SECS: u64 = 30;
+/// A running task without a heartbeat for this long is considered dead.
+const RUNNING_TASK_TIMEOUT_SECS: i64 = 180;
+/// Pending tasks may legitimately wait behind long jobs; reclaim only after this.
+const PENDING_TASK_TIMEOUT_SECS: i64 = 3600;
+/// Startup recovery cannot know the previous process uptime, so any leftover
+/// `running` row is treated as orphaned almost immediately.
+const STARTUP_RUNNING_GRACE_SECS: i64 = 1;
 
-/// Limits concurrent library jobs; max can be changed at runtime from settings.
+/// Limits concurrent library jobs. A permit-based implementation avoids the
+/// lost-wakeup race in notify_waiters and guarantees every queued task is
+/// eventually polled when a slot is released.
+#[derive(Clone)]
 struct DynamicLimiter {
-    active: AtomicUsize,
-    max: AtomicUsize,
-    notify: Notify,
+    inner: Arc<LimiterInner>,
+}
+
+struct LimiterInner {
+    state: Mutex<LimiterState>,
+    available: Notify,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    active: usize,
+    max: usize,
+    notified: bool,
 }
 
 impl DynamicLimiter {
     fn new(max: usize) -> Self {
         Self {
-            active: AtomicUsize::new(0),
-            max: AtomicUsize::new(max.clamp(1, 64)),
-            notify: Notify::new(),
+            inner: Arc::new(LimiterInner {
+                state: Mutex::new(LimiterState {
+                    active: 0,
+                    max: max.clamp(1, 64),
+                    notified: false,
+                }),
+                available: Notify::new(),
+            }),
         }
     }
 
     fn set_max(&self, max: usize) {
-        self.max.store(max.clamp(1, 64), Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let max = max.clamp(1, 64);
+        let mut state = self.inner.state.lock().unwrap();
+        if state.max == max {
+            return;
+        }
+        state.max = max;
+        state.notified = true;
+        drop(state);
+        self.inner.available.notify_one();
     }
 
     fn max(&self) -> usize {
-        self.max.load(Ordering::Relaxed)
+        self.inner.state.lock().unwrap().max
     }
 
-    async fn acquire(&self) {
+    fn active(&self) -> usize {
+        self.inner.state.lock().unwrap().active
+    }
+
+    async fn acquire(&self, cancel: &CancellationToken) -> bool {
         loop {
-            let max = self.max.load(Ordering::Acquire);
-            let cur = self.active.load(Ordering::Acquire);
-            if cur < max {
-                if self
-                    .active
-                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return;
+            let permit = {
+                let mut state = self.inner.state.lock().unwrap();
+                if state.active < state.max {
+                    state.active += 1;
+                    state.notified = false;
+                    true
+                } else {
+                    state.notified = true;
+                    false
                 }
-                continue;
+            };
+            if permit {
+                return true;
             }
-            self.notify.notified().await;
+            tokio::select! {
+                _ = self.inner.available.notified() => {}
+                _ = cancel.cancelled() => return false,
+            }
         }
     }
 
     fn release(&self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        self.notify.notify_one();
+        let mut state = self.inner.state.lock().unwrap();
+        state.active = state.active.saturating_sub(1);
+        let should_notify = state.notified;
+        state.notified = false;
+        drop(state);
+        if should_notify {
+            self.inner.available.notify_one();
+        }
     }
 }
 
+/// Shared task runtime. All fields are cheap handles, so cloning the manager is
+/// how background jobs get an owned handle without rebuilding the struct.
 #[derive(Clone)]
 pub struct TaskManager {
-    db: Database,
-    config: Arc<Config>,
-    tx: broadcast::Sender<crate::db::SyncTask>,
     limiter: Arc<DynamicLimiter>,
-    /// Active cancel tokens keyed by library id.
-    cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    notify: Arc<Notify>,
+    tokens: Arc<Mutex<HashMap<String, String>>>,
+    task_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    publisher: broadcast::Sender<SyncTask>,
+    db: Arc<Database>,
+    config: Arc<Config>,
 }
 
 impl TaskManager {
     pub fn new(db: Database, config: Config) -> Self {
-        let (tx, _) = broadcast::channel(256);
-        db.set_task_events(tx.clone());
+        let (publisher, _) = broadcast::channel(256);
+        db.set_task_events(publisher.clone());
         let max_jobs = db
             .get_sync_settings(&config)
             .map(|s| s.max_jobs)
             .unwrap_or(config.max_jobs);
         tracing::info!("Task manager: max concurrent library jobs = {max_jobs} (adds unlimited)");
         Self {
-            db,
+            db: Arc::new(db),
             limiter: Arc::new(DynamicLimiter::new(max_jobs)),
+            notify: Arc::new(Notify::new()),
+            tokens: Arc::new(Mutex::new(HashMap::new())),
+            task_tokens: Arc::new(Mutex::new(HashMap::new())),
+            publisher,
             config: Arc::new(config),
-            tx,
-            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<crate::db::SyncTask> {
-        self.tx.subscribe()
+    pub fn subscribe(&self) -> broadcast::Receiver<SyncTask> {
+        self.publisher.subscribe()
     }
 
     /// Apply admin-configured sync concurrency (takes effect for newly waiting jobs).
@@ -106,24 +158,33 @@ impl TaskManager {
     }
 
     pub fn active_jobs(&self) -> usize {
-        self.limiter.active.load(Ordering::Relaxed)
+        self.limiter.active()
     }
 
-    fn register_cancel(&self, library_id: &str) -> CancellationToken {
-        let mut map = self.cancels.lock().unwrap();
-        if let Some(prev) = map.remove(library_id) {
-            prev.cancel();
-        }
+    fn register_cancel(&self, library_id: &str, task_id: &str) -> CancellationToken {
         let token = CancellationToken::new();
-        map.insert(library_id.to_string(), token.clone());
+        let mut libraries = self.tokens.lock().unwrap();
+        if let Some(prev_task) = libraries.insert(library_id.to_string(), task_id.to_string()) {
+            self.task_tokens
+                .lock()
+                .unwrap()
+                .remove(&prev_task)
+                .unwrap_or(CancellationToken::new())
+                .cancel();
+        }
+        self.task_tokens
+            .lock()
+            .unwrap()
+            .insert(task_id.to_string(), token.clone());
         token
     }
 
     /// Cancel pending/running jobs for a library. Already-indexed components are kept.
     pub fn cancel_library(&self, library_id: &str) -> anyhow::Result<serde_json::Value> {
         {
-            let mut map = self.cancels.lock().unwrap();
-            if let Some(token) = map.remove(library_id) {
+            let task_id = self.tokens.lock().unwrap().remove(library_id);
+            if let Some(token) = task_id.and_then(|id| self.task_tokens.lock().unwrap().remove(&id))
+            {
                 token.cancel();
             }
         }
@@ -144,6 +205,100 @@ impl TaskManager {
             "component_count": count,
         }))
     }
+    /// Queue snapshot for the UI. Counts are derived from persisted task records.
+    pub fn queue_status(&self) -> anyhow::Result<serde_json::Value> {
+        let tasks = self.db.list_sync_tasks(None, None, 500)?;
+        let count = |status: &str| tasks.iter().filter(|task| task.status == status).count();
+        Ok(serde_json::json!({
+            "max_jobs": self.limiter.max(),
+            "active_jobs": self.active_jobs(),
+            "queued": count("pending"),
+            "running": count("running"),
+            "completed": count("completed"),
+            "failed": count("failed"),
+            "cancelled": count("cancelled"),
+        }))
+    }
+
+    /// Signal a live running job by task id. Returns true when a live token was
+    /// cancelled; persisted rows are cancelled separately through the database.
+    pub fn cancel_by_task_id(&self, task_id: &str) -> anyhow::Result<bool> {
+        let token = self.task_tokens.lock().unwrap().remove(task_id);
+        let cancelled = token.is_some();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        // Keep the library index consistent so a later queue can be registered.
+        let mut libraries = self.tokens.lock().unwrap();
+        libraries.retain(|_, id| id != task_id);
+        self.notify.notify_waiters();
+        Ok(cancelled)
+    }
+
+    /// Cancel every live job and every recorded `pending` row. Returns the total
+    /// number of jobs affected (live tokens plus rows flipped by the database).
+    pub fn cancel_all(&self) -> anyhow::Result<usize> {
+        let tokens: Vec<CancellationToken> = {
+            let mut libraries = self.tokens.lock().unwrap();
+            let mut task_tokens = self.task_tokens.lock().unwrap();
+            libraries
+                .drain()
+                .filter_map(|(_, task_id)| task_tokens.remove(&task_id))
+                .collect()
+        };
+        let live = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        let pending = self.db.cancel_pending_tasks(None)?;
+        self.notify.notify_waiters();
+        Ok(live + pending)
+    }
+
+    /// Recover interrupted jobs at startup: mark stale records failed so the
+    /// UI never reports an impossible "no running task, all queued" state.
+    pub fn recover_orphaned_tasks(&self) -> anyhow::Result<usize> {
+        // Any task left running by a previous process is already dead.
+        let detached = self.db.reap_stale_sync_tasks(
+            STARTUP_RUNNING_GRACE_SECS,
+            PENDING_TASK_TIMEOUT_SECS * 24 * 365,
+        )?;
+        let mut stale_libraries = Vec::new();
+        for library_id in self.db.list_library_ids()? {
+            if matches!(
+                self.db.get_library(&library_id)?,
+                Some(lib) if lib.status == "syncing" || lib.status == "pending"
+            ) {
+                let _ = self
+                    .db
+                    .mark_library_failed(&library_id, "同步被中断，请重新同步");
+                stale_libraries.push(library_id);
+            }
+        }
+        tracing::warn!(
+            "Recovered {} stale tasks and {} stale libraries at startup",
+            detached.len(),
+            stale_libraries.len()
+        );
+        Ok(detached.len())
+    }
+
+    /// Periodic heartbeat/watchdog. Running jobs refresh their heartbeat; tasks
+    /// missing one for `RUNNING_TASK_TIMEOUT_SECS` are failed so their slot is
+    /// released and the queue can never stall silently.
+    pub fn start_watchdog(self: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+                if let Err(e) = self
+                    .db
+                    .reap_stale_sync_tasks(RUNNING_TASK_TIMEOUT_SECS, PENDING_TASK_TIMEOUT_SECS)
+                {
+                    tracing::error!("Task watchdog failed: {e}");
+                }
+            }
+        });
+    }
 
     async fn run_job<F, Fut>(
         &self,
@@ -157,7 +312,9 @@ impl TaskManager {
     {
         let limiter = self.limiter.clone();
         let db = self.db.clone();
-        let cancels = self.cancels.clone();
+        let task_tokens = self.task_tokens.clone();
+        let tokens = self.tokens.clone();
+        let notify = self.notify.clone();
 
         let _ = db.update_sync_task(
             &task_id,
@@ -168,25 +325,52 @@ impl TaskManager {
 
         if cancel.is_cancelled() {
             let _ = db.update_sync_task(&task_id, 0, "Cancelled before start", Some("cancelled"));
-            Self::cleanup_token(&cancels, &library_id, &cancel);
+            Self::cleanup_token(&tokens, &task_tokens, &library_id, &task_id, &cancel);
+            notify.notify_waiters();
             return;
         }
 
-        limiter.acquire().await;
+        if !limiter.acquire(&cancel).await {
+            let _ = db.update_sync_task(&task_id, 0, "Cancelled while queued", Some("cancelled"));
+            let count = db.count_library_components(&library_id).unwrap_or(0);
+            let _ = db.update_library_status(&library_id, "ready", Some(count));
+            Self::cleanup_token(&tokens, &task_tokens, &library_id, &task_id, &cancel);
+            notify.notify_waiters();
+            return;
+        }
 
         if cancel.is_cancelled() {
             limiter.release();
             let _ = db.update_sync_task(&task_id, 0, "Cancelled while queued", Some("cancelled"));
             let count = db.count_library_components(&library_id).unwrap_or(0);
             let _ = db.update_library_status(&library_id, "ready", Some(count));
-            Self::cleanup_token(&cancels, &library_id, &cancel);
+            Self::cleanup_token(&tokens, &task_tokens, &library_id, &task_id, &cancel);
+            notify.notify_waiters();
             return;
         }
 
         let _ = db.update_sync_task(&task_id, 1, "Queued job started...", Some("running"));
+        let heartbeat_db = db.clone();
+        let heartbeat_task = task_id.clone();
+        let heartbeat_cancel = cancel.clone();
+        let heartbeat = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(HEARTBEAT_INTERVAL_SECS)) => {
+                        if let Err(e) = heartbeat_db.heartbeat_sync_task(&heartbeat_task) {
+                            tracing::warn!("Failed to write task heartbeat: {e}");
+                        }
+                    }
+                    _ = heartbeat_cancel.cancelled() => break,
+                }
+            }
+        });
+
         let result = work(cancel.clone()).await;
+        heartbeat.abort();
         limiter.release();
-        Self::cleanup_token(&cancels, &library_id, &cancel);
+        Self::cleanup_token(&tokens, &task_tokens, &library_id, &task_id, &cancel);
+        notify.notify_waiters();
 
         match result {
             Ok(()) => {}
@@ -216,13 +400,19 @@ impl TaskManager {
     }
 
     fn cleanup_token(
-        cancels: &Mutex<HashMap<String, CancellationToken>>,
+        libraries: &Mutex<HashMap<String, String>>,
+        task_tokens: &Mutex<HashMap<String, CancellationToken>>,
         library_id: &str,
+        task_id: &str,
         token: &CancellationToken,
     ) {
-        let mut map = cancels.lock().unwrap();
-        if map.get(library_id).is_some_and(|t| t == token) {
-            map.remove(library_id);
+        let mut libraries = libraries.lock().unwrap();
+        if libraries.get(library_id).is_some_and(|id| id == task_id) {
+            libraries.remove(library_id);
+        }
+        let mut task_tokens = task_tokens.lock().unwrap();
+        if task_tokens.get(task_id).is_some_and(|t| t == token) {
+            task_tokens.remove(task_id);
         }
     }
 
@@ -235,7 +425,7 @@ impl TaskManager {
         let task = self.db.create_sync_task(&library_id)?;
         let task_id = task.id.clone();
         let return_task_id = task_id.clone();
-        let cancel = self.register_cancel(&library_id);
+        let cancel = self.register_cancel(&library_id, &task_id);
 
         let db = self.db.clone();
         let config = self.config.clone();
@@ -245,7 +435,7 @@ impl TaskManager {
         let local_path = PathBuf::from(&library.local_path);
         let name = library.name.clone();
         let source_type = library.source_type.clone();
-        let this = self.clone();
+        let this = Arc::new(self.clone());
 
         tokio::spawn(async move {
             this.run_job(
@@ -290,14 +480,14 @@ impl TaskManager {
         let task = self.db.create_sync_task(&library_id)?;
         let task_id = task.id.clone();
         let return_task_id = task_id.clone();
-        let cancel = self.register_cancel(&library_id);
+        let cancel = self.register_cancel(&library_id, &task_id);
 
         let db = self.db.clone();
         let config = self.config.clone();
         let lib_id = library_id.clone();
         let local_path = PathBuf::from(&library.local_path);
         let name = library.name.clone();
-        let this = self.clone();
+        let this = Arc::new(self.clone());
 
         tokio::spawn(async move {
             this.run_job(
@@ -350,14 +540,14 @@ impl TaskManager {
         let task = self.db.create_sync_task(&library_id)?;
         let task_id = task.id.clone();
         let return_task_id = task_id.clone();
-        let cancel = self.register_cancel(&library_id);
+        let cancel = self.register_cancel(&library_id, &task_id);
 
         let db = self.db.clone();
         let config = self.config.clone();
         let lib_id = library_id.clone();
         let local_path = PathBuf::from(&library.local_path);
         let name = library.name.clone();
-        let this = self.clone();
+        let this = Arc::new(self.clone());
 
         tokio::spawn(async move {
             this.run_job(
@@ -384,5 +574,51 @@ impl TaskManager {
         });
 
         Ok(return_task_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicLimiter;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn limiter_hands_off_released_slot() {
+        let limiter = DynamicLimiter::new(1);
+        let cancel = CancellationToken::new();
+        assert!(limiter.acquire(&cancel).await);
+
+        let second = limiter.clone();
+        let second_cancel = cancel.clone();
+        let waiter = tokio::spawn(async move { second.acquire(&second_cancel).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        limiter.release();
+
+        let acquired = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("queued task timed out")
+            .expect("waiter task failed");
+        assert!(acquired);
+        assert_eq!(limiter.active(), 1);
+    }
+
+    #[tokio::test]
+    async fn limiter_wait_is_cancellable() {
+        let limiter = DynamicLimiter::new(1);
+        let owner_cancel = CancellationToken::new();
+        assert!(limiter.acquire(&owner_cancel).await);
+
+        let waiting_cancel = CancellationToken::new();
+        let waiting = waiting_cancel.clone();
+        let task = tokio::spawn(async move { limiter.acquire(&waiting).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waiting_cancel.cancel();
+
+        let acquired = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel wait timed out")
+            .expect("waiter task failed");
+        assert!(!acquired);
     }
 }

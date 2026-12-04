@@ -17,10 +17,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Database, tasks: TaskManager, config: Config) -> Self {
+    pub fn new(db: Database, tasks: Arc<TaskManager>, config: Config) -> Self {
         Self {
             db,
-            tasks: Arc::new(tasks),
+            tasks,
             config: Arc::new(config),
             mcp_activity: Arc::new(McpActivity::new()),
         }

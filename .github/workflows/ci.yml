@@ -43,7 +43,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
   frontend:
     name: frontend

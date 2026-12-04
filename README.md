@@ -310,7 +310,11 @@ $env:COMPIRA_API_KEY = "cmcp_xxxxxxxx"
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/tasks` / `/tasks/{id}` | 同步与入库进度 |
+| `GET` | `/tasks` / `/tasks/{id}` | 同步与入库进度（`?status=` 可按状态过滤） |
+| `DELETE` | `/tasks/{id}` | 删除任务记录（保留库本身） |
+| `POST` / `DELETE` | `/tasks/{id}/cancel` | 取消单个任务（幂等，未知任务返回 404） |
+| `GET` | `/tasks/queue` | 队列概况：`max_jobs` / `active_jobs` / 各状态计数 |
+| `POST` | `/sync/cancel` | 取消全部运行中与排队中的任务 → `{ "cancelled": n }` |
 | `GET` | `/ai/status` | LLM 是否可用（脱敏） |
 | `GET` / `PUT` | `/settings/llm` | 管理员读写 LLM 配置 |
 | `GET` / `POST` | `/api-keys` | API Key 管理 |

@@ -81,8 +81,14 @@ pub fn routes(state: AppState) -> Router {
         )
         .route("/mcp/activity/stream", get(stream_mcp_activity))
         .route("/tasks", get(list_tasks))
+        .route("/tasks/queue", get(queue_status))
         .route("/tasks/stream", get(stream_tasks))
-        .route("/tasks/{id}", get(get_task))
+        .route(
+            "/tasks/{id}",
+            get(get_task).post(cancel_task).delete(delete_task),
+        )
+        .route("/tasks/{id}/cancel", post(cancel_task).delete(cancel_task))
+        .route("/sync/cancel", post(cancel_sync))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
         .route("/api-keys/{id}/regenerate", post(regenerate_api_key))
@@ -210,11 +216,41 @@ async fn create_library(
         req.repo_url.clone()
     };
 
+    // Validate the branch against the remote so an unknown branch (e.g. `master`
+    // on a `main`-only repo) is corrected instead of failing later in sync.
+    let branch = if source_type == "git" {
+        let repo_url_for_probe = repo_url.clone();
+        let requested = req.branch.trim().to_string();
+        let requested_for_probe = requested.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::git::resolve_branch(&repo_url_for_probe, &requested_for_probe)
+        })
+        .await
+        .ok()
+        .flatten();
+        match (resolved, requested.is_empty()) {
+            (Some(branch), _) => branch,
+            // Nothing resolved and the caller picked nothing: keep the default.
+            (None, true) => default_branch(),
+            (None, false) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("branch '{}' not found in {repo_url}", req.branch),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        req.branch.clone()
+    };
+
     match state.db.create_library_with_id(
         &id,
         &req.name,
         &repo_url,
-        &req.branch,
+        &branch,
         &local_path.to_string_lossy(),
         req.rules.as_deref(),
         source_type,
@@ -710,6 +746,32 @@ async fn update_library(
         lib.name = name;
     }
     if let Some(branch) = req.branch {
+        let branch = branch.trim().to_string();
+        if branch.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "branch must not be empty" })),
+            )
+                .into_response();
+        }
+        if branch != lib.branch && lib.source_type == "git" {
+            let repo_url = lib.repo_url.clone();
+            let probe = branch.clone();
+            let resolved =
+                tokio::task::spawn_blocking(move || crate::git::resolve_branch(&repo_url, &probe))
+                    .await
+                    .ok()
+                    .flatten();
+            if resolved.is_none() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("branch '{branch}' not found in {}", lib.repo_url),
+                    })),
+                )
+                    .into_response();
+            }
+        }
         lib.branch = branch;
     }
     if let Some(rules) = req.rules {
@@ -730,6 +792,7 @@ async fn delete_library(
         let path = std::path::PathBuf::from(&lib.local_path);
         let _ = crate::git::remove_repo(&path);
     }
+    let _ = state.tasks.cancel_library(&id);
     match state.db.delete_library(&id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => err_response(e),
@@ -926,17 +989,73 @@ async fn clear_mcp_activity(auth: AuthUser, State(state): State<AppState>) -> im
     StatusCode::NO_CONTENT.into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct TaskQuery {
     library_id: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
 }
 
 async fn list_tasks(
     State(state): State<AppState>,
     Query(q): Query<TaskQuery>,
 ) -> impl IntoResponse {
-    match state.db.list_sync_tasks(q.library_id.as_deref()) {
+    match state.db.list_sync_tasks(
+        q.library_id.as_deref(),
+        q.status.as_deref(),
+        q.limit.unwrap_or(100),
+    ) {
         Ok(items) => Json(items).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn queue_status(State(state): State<AppState>) -> impl IntoResponse {
+    match state.tasks.queue_status() {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+/// Cancel a single task. Signals the live worker (if any) and flips the stored
+/// row so a queued-but-not-yet-started task never runs. Idempotent for tasks
+/// that already finished, and 404 only when the task is unknown.
+async fn cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let exists = match state.db.get_sync_task(&id) {
+        Ok(task) => task.is_some(),
+        Err(e) => return err_response(e),
+    };
+    if !exists {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(e) = state.tasks.cancel_by_task_id(&id) {
+        return err_response(e);
+    }
+    match state.db.cancel_sync_task(&id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn delete_task(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let active = matches!(
+        state.db.get_sync_task(&id),
+        Ok(Some(ref task)) if task.status == "running" || task.status == "pending"
+    );
+    if active {
+        return (StatusCode::CONFLICT, "Cancel the task before deleting it").into_response();
+    }
+    let _ = state.tasks.cancel_by_task_id(&id);
+    match state.db.delete_sync_task(&id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn cancel_sync(State(state): State<AppState>) -> impl IntoResponse {
+    match state.tasks.cancel_all() {
+        Ok(n) => Json(serde_json::json!({ "cancelled": n })).into_response(),
         Err(e) => err_response(e),
     }
 }

@@ -14,18 +14,112 @@ pub fn clone_or_pull(repo_url: &str, branch: &str, local_path: &Path) -> anyhow:
     }
 }
 
-/// Try preferred branch then common defaults (main/master/dev).
+/// Branches we fall back to when the requested branch does not exist upstream.
+const FALLBACK_BRANCHES: &[&str] = &["main", "master", "dev", "develop", "next", "v4"];
+
+/// List the remote's branch names without cloning, plus the remote default
+/// branch (`HEAD` symbolic ref) when the server advertises it.
+pub fn remote_branches(repo_url: &str) -> anyhow::Result<(Vec<String>, Option<String>)> {
+    let mut callbacks = git2::RemoteCallbacks::new();
+    callbacks.credentials(|_url, username, allowed| {
+        if allowed.contains(git2::CredentialType::SSH_KEY) {
+            git2::Cred::ssh_key_from_agent(username.unwrap_or("git"))
+        } else {
+            git2::Cred::default()
+        }
+    });
+    let mut conn = git2::Remote::create_detached(repo_url)?;
+    conn.connect_auth(git2::Direction::Fetch, Some(callbacks), None)?;
+    let list = conn.list()?;
+    let mut branches = Vec::new();
+    for head in list.iter() {
+        if let Some(branch) = head.name().strip_prefix("refs/heads/") {
+            branches.push(branch.to_string());
+        }
+    }
+    let default_branch = conn
+        .default_branch()
+        .ok()
+        .and_then(|buf| buf.as_str().map(|s| s.to_string()))
+        .and_then(|name| name.strip_prefix("refs/heads/").map(|s| s.to_string()))
+        .filter(|name| branches.iter().any(|b| b == name));
+    Ok((branches, default_branch))
+}
+
+/// Resolve the branch to clone: the requested one when it exists upstream,
+/// otherwise the remote default, then well-known names, then the first
+/// advertised branch so an unknown default (e.g. `trunk`) still works.
+pub fn resolve_branch(repo_url: &str, requested: &str) -> Option<String> {
+    let requested = requested.trim();
+    let (branches, default_branch) = match remote_branches(repo_url) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!("Could not list branches for {repo_url}: {e}");
+            return None;
+        }
+    };
+    if !requested.is_empty() && branches.iter().any(|b| b == requested) {
+        return Some(requested.to_string());
+    }
+    if let Some(default_branch) = default_branch {
+        return Some(default_branch);
+    }
+    for candidate in FALLBACK_BRANCHES {
+        if branches.iter().any(|b| b == candidate) {
+            return Some((*candidate).to_string());
+        }
+    }
+    if requested.is_empty() {
+        branches.into_iter().next()
+    } else {
+        tracing::warn!(
+            "Branch {requested} not found for {repo_url}; available: [{}]",
+            branches.join(",")
+        );
+        None
+    }
+}
+
+/// Try the preferred branch, then validated fallbacks. Returns the branch that
+/// actually matched so the caller can persist it.
 pub fn clone_or_pull_try_branches(
     repo_url: &str,
     preferred_branch: &str,
     local_path: &Path,
 ) -> anyhow::Result<String> {
     let mut tried = Vec::new();
-    let mut branches = vec![preferred_branch.to_string()];
-    for b in ["main", "master", "dev"] {
-        if !branches.iter().any(|x| x == b) {
-            branches.push(b.to_string());
+    let mut branches = Vec::new();
+    match remote_branches(repo_url) {
+        Ok((available, default_branch)) => {
+            let preferred = preferred_branch.trim();
+            if !preferred.is_empty() && available.iter().any(|b| b == preferred) {
+                branches.push(preferred.to_string());
+            }
+            if let Some(default_branch) = default_branch {
+                if !branches.contains(&default_branch) {
+                    branches.push(default_branch);
+                }
+            }
+            for candidate in FALLBACK_BRANCHES {
+                if available.iter().any(|b| b == candidate)
+                    && !branches.iter().any(|b| b == candidate)
+                {
+                    branches.push((*candidate).to_string());
+                }
+            }
         }
+        Err(e) => {
+            tracing::warn!("Could not list branches for {repo_url}: {e}; probing blindly");
+            branches.push(preferred_branch.to_string());
+            for candidate in FALLBACK_BRANCHES {
+                if !branches.iter().any(|b| b == candidate) {
+                    branches.push((*candidate).to_string());
+                }
+            }
+        }
+    }
+    if branches.is_empty() {
+        anyhow::bail!("no usable branch found for {repo_url}");
     }
     let mut last_err = None;
     for branch in branches {

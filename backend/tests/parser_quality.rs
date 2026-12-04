@@ -131,3 +131,29 @@ fn bulk_scan_skips_demo_and_test_files() {
     let parsed = scan_and_parse_directory("test", dir.path()).unwrap();
     assert_eq!(parsed.len(), 1);
 }
+
+#[test]
+fn collects_vue_ecosystem_paths_from_src_and_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = [
+        "src/components/AppButton.vue",
+        "packages/theme/src/ThemeProvider.ts",
+        "packages/input/src/InputField.mjs",
+        "docs/examples/Demo.vue",
+        "src/examples/Example.vue",
+    ];
+    for path in paths {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, "<template><div /></template>").unwrap();
+    }
+
+    let mut found = collect_component_paths(root, true);
+    found.sort();
+    assert!(found.iter().any(|p| p.ends_with("AppButton.vue")));
+    assert!(found.iter().any(|p| p.ends_with("ThemeProvider.ts")));
+    assert!(found.iter().any(|p| p.ends_with("InputField.mjs")));
+    assert!(!found.iter().any(|p| p.contains("docs/examples")));
+    assert!(!found.iter().any(|p| p.contains("src/examples")));
+}

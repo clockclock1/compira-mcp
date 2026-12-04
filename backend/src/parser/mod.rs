@@ -26,7 +26,7 @@ use crate::db::{Component, EventDef, PropDef, SlotDef};
 
 /// Explicit uploads / single-file paths may include script modules and multi-file frameworks.
 const COMPONENT_EXTENSIONS: &[&str] = &[
-    "vue", "uvue", "tsx", "jsx", "ts", "js", "svelte", "astro", "dart", "wxml", "html",
+    "vue", "uvue", "tsx", "jsx", "ts", "js", "mjs", "svelte", "astro", "dart", "wxml", "html",
 ];
 /// Whole-repo bulk scan: UI-ish files only (avoids indexing every util .ts/.js).
 const BULK_COMPONENT_EXTENSIONS: &[&str] =
@@ -75,7 +75,8 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
     let normalized = rel.replace('\\', "/");
     let lowered = normalized.to_ascii_lowercase();
 
-    const NON_COMPONENT_DIRS: &[&str] = &[
+    // Directories that never hold shippable components.
+    const HARD_EXCLUDED_DIRS: &[&str] = &[
         "/node_modules/",
         "/demo/",
         "/demos/",
@@ -88,6 +89,11 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
         "/playground/",
         "/scripts/",
         "/icons/",
+    ];
+    // Directories that only matter for non-component helpers in generic
+    // repositories; Vue ecosystem packages legitimately nest components under
+    // packages/<name>/src/theme|types|utils|styles.
+    const WEAK_EXCLUDED_DIRS: &[&str] = &[
         "/styles/",
         "/theme/",
         "/locales/",
@@ -97,7 +103,7 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
         "/design/",
         "/tokens/",
     ];
-    if NON_COMPONENT_DIRS.iter().any(|dir| lowered.contains(dir))
+    if HARD_EXCLUDED_DIRS.iter().any(|dir| lowered.contains(dir))
         || lowered.contains("/__")
         || lowered.contains(".min.")
         || lowered.contains(".stories.")
@@ -112,8 +118,14 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_lowercase();
+    let vue_ecosystem = bulk && is_vue_ecosystem_component_path(path, &ext);
+    if !vue_ecosystem && WEAK_EXCLUDED_DIRS.iter().any(|dir| lowered.contains(dir)) {
+        return false;
+    }
     if bulk {
-        is_bulk_component_extension(&ext) || is_bulk_named_component(path)
+        is_bulk_component_extension(&ext)
+            || is_bulk_named_component(path)
+            || is_vue_ecosystem_component_path(path, &ext)
     } else {
         is_component_extension(&ext) || is_bulk_named_component(path)
     }
@@ -135,6 +147,37 @@ fn is_bulk_component_extension(ext: &str) -> bool {
     BULK_COMPONENT_EXTENSIONS.contains(&ext.to_lowercase().as_str())
 }
 
+/// Vue-ecosystem component packages keep SFCs or TS factories in src/ and
+/// packages/ trees (VitePress, FormKit, Nuxt UI, shadcn-vue). Accept those
+/// locations in bulk scans while still excluding docs/demo/test folders.
+fn is_vue_ecosystem_component_path(path: &Path, ext: &str) -> bool {
+    if !matches!(ext, "vue" | "ts" | "js" | "mjs") {
+        return false;
+    }
+    let path_l = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    if !(path_l.contains("/src/") || path_l.contains("/packages/")) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ext == "vue"
+        || name.contains("component")
+        || name.contains("widget")
+        || name.contains("input")
+        || name.contains("button")
+        || name.contains("field")
+        || name.contains("form")
+        || name.contains("table")
+        || name.contains("select")
+        || name.contains("dialog")
+        || name.contains("modal")
+        || name.contains("layout")
+        || name.contains("theme")
+}
+
 /// Parse a single component file relative to `root`.
 pub fn parse_component_file(
     library_id: &str,
@@ -153,8 +196,8 @@ pub fn parse_component_file(
     let primary = std::fs::read_to_string(&path)?;
     let rel_path = relative_path.replace('\\', "/");
     let framework = detect_framework(root, &path, &ext, &primary);
-
     // Skip non-component scripts that slipped into explicit .ts/.js uploads/scans.
+
     if matches!(ext.as_str(), "ts" | "js" | "html")
         && matches!(framework.as_str(), "js" | "unknown")
         && !looks_like_generic_component(&path, &primary)
@@ -668,7 +711,9 @@ pub fn collect_component_paths(root: &Path, bulk: bool) -> Vec<String> {
             .unwrap_or_default()
             .to_lowercase();
         let ok = if bulk {
-            is_bulk_component_extension(&ext) || is_bulk_named_component(path)
+            is_bulk_component_extension(&ext)
+                || is_bulk_named_component(path)
+                || is_vue_ecosystem_component_path(path, &ext)
         } else {
             is_component_extension(&ext) || is_bulk_named_component(path)
         };
