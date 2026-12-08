@@ -635,87 +635,176 @@ impl Database {
         Ok(())
     }
 
+    /// Column weights mirrored by the `bm25(components_fts, ...)` argument list
+    /// below (library_name, name, description, props, events, tags, source).
+    /// `name` dominates; demo-ish source snippets are the least trusted signal.
+    const BM25_WEIGHTS: &str = "1.0, 12.0, 4.0, 3.0, 3.0, 2.0, 0.5";
+
     pub fn search_components(
         &self,
         query: &str,
         library_id: Option<&str>,
         limit: i64,
     ) -> anyhow::Result<Vec<ComponentSearchResult>> {
-        let conn = self.conn.lock().unwrap();
-        let fts_query = query
-            .split_whitespace()
-            .map(|w| format!("\"{}\"", w.replace('"', "")))
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let terms = Self::query_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Prefix-match every term so `buton`, `btn` and `dialog` still hit long
+        // identifiers, and keep terms AND-ed so multi-word queries narrow.
+        let fts_query = terms
+            .iter()
+            .map(|term| format!("\"{}\"*", term.replace('"', "")))
             .collect::<Vec<_>>()
-            .join(" OR ");
+            .join(" AND ");
 
-        let _sql = if library_id.is_some() {
-            "SELECT component_id, library_id, library_name, name, description, bm25(components_fts) as score
-             FROM components_fts WHERE components_fts MATCH ?1 AND library_id = ?2
-             ORDER BY score LIMIT ?3"
-        } else {
-            "SELECT component_id, library_id, library_name, name, description, bm25(components_fts) as score
-             FROM components_fts WHERE components_fts MATCH ?1
-             ORDER BY score LIMIT ?2"
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT component_id, library_id, library_name, name, description,
+                    bm25(components_fts, {weights}) AS bm25_score
+             FROM components_fts
+             WHERE components_fts MATCH ?1{}
+             ORDER BY bm25_score
+             LIMIT ?{}",
+            if library_id.is_some() {
+                " AND library_id = ?2"
+            } else {
+                ""
+            },
+            if library_id.is_some() { 3 } else { 2 },
+            weights = Self::BM25_WEIGHTS,
+        );
+
+        // Over-fetch so name bonuses and the relevance cut are applied to a
+        // wider candidate pool before trimming back to `limit`.
+        let pool = (limit.saturating_mul(8)).clamp(50, 400);
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
         };
 
-        let sql = _sql;
-
-        let mut results = Vec::new();
-        if let Some(lib_id) = library_id {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![fts_query, lib_id, limit], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, f64>(5)?,
-                ))
-            })?;
-            for row in rows.flatten() {
-                results.push(self.build_search_result(&conn, row)?);
-            }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = if let Some(lib_id) = library_id {
+            let mapped = stmt.query_map(params![fts_query, lib_id, pool], map_row)?;
+            mapped.flatten().collect::<Vec<_>>()
         } else {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![fts_query, limit], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, f64>(5)?,
-                ))
-            })?;
-            for row in rows.flatten() {
-                results.push(self.build_search_result(&conn, row)?);
-            }
+            let mapped = stmt.query_map(params![fts_query, pool], map_row)?;
+            mapped.flatten().collect::<Vec<_>>()
+        };
+        drop(stmt);
+
+        let mut candidates: Vec<(ComponentSearchResult, f64)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (id, lib_id, library_name, name, description, bm25_score) = row;
+            let (file_path, framework): (String, String) = match conn.query_row(
+                "SELECT file_path, framework FROM components WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(v) => v,
+                // FTS row whose component was removed by a re-sync.
+                Err(_) => continue,
+            };
+            candidates.push((
+                ComponentSearchResult {
+                    id,
+                    library_id: lib_id,
+                    library_name,
+                    name,
+                    file_path,
+                    framework,
+                    description,
+                    score: 0.0,
+                },
+                bm25_score,
+            ));
         }
-        Ok(results)
+        drop(conn);
+
+        // Drop weak tail hits: a candidate must be within 40% of the strongest
+        // bm25 magnitude, so loosely related rows do not pad the result list.
+        let best_magnitude = candidates
+            .iter()
+            .map(|(_, bm25)| bm25.abs())
+            .fold(0.0_f64, f64::max);
+        let cutoff = best_magnitude * 0.4;
+        candidates.retain(|(_, bm25)| bm25.abs() >= cutoff);
+
+        // `weakest` anchors the bm25 normalisation inside the surviving pool.
+        let weakest = candidates
+            .iter()
+            .map(|(_, bm25)| bm25.abs())
+            .fold(f64::MAX, f64::min);
+        for (result, bm25_score) in candidates.iter_mut() {
+            result.score = Self::relevance_score(&result.name, &terms, *bm25_score, weakest);
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.score
+                .partial_cmp(&a.0.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.name.cmp(&b.0.name))
+                .then_with(|| a.0.file_path.cmp(&b.0.file_path))
+        });
+        candidates.dedup_by(|a, b| {
+            a.0.name.eq_ignore_ascii_case(&b.0.name) && a.0.library_id == b.0.library_id
+        });
+        Ok(candidates
+            .into_iter()
+            .take(limit as usize)
+            .map(|(result, _)| result)
+            .collect())
     }
 
-    fn build_search_result(
-        &self,
-        conn: &Connection,
-        row: (String, String, String, String, Option<String>, f64),
-    ) -> anyhow::Result<ComponentSearchResult> {
-        let (id, library_id, library_name, name, description, score) = row;
-        let (file_path, framework): (String, String) = conn.query_row(
-            "SELECT file_path, framework FROM components WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(ComponentSearchResult {
-            id,
-            library_id,
-            library_name,
-            name,
-            file_path,
-            framework,
-            description,
-            score,
-        })
+    /// Split a free-text query into searchable terms, dropping FTS operators and
+    /// single-character noise.
+    fn query_terms(query: &str) -> Vec<String> {
+        query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .filter(|term| term.chars().count() > 1)
+            .take(8)
+            .map(|term| term.to_lowercase())
+            .collect()
+    }
+
+    /// bm25 only ranks; it does not know that a component *named* `Button` beats
+    /// one that merely mentions a button in its template. Normalise bm25 into
+    /// `[0, 1]` and multiply by a name-match bonus so exact/prefix names float to
+    /// the top while pure bm25 ordering still breaks ties.
+    ///
+    /// bm25 comes back negative (more negative is better) with very small
+    /// magnitudes (often ~1e-6), so it must be normalised, not added to.
+    fn relevance_score(name: &str, terms: &[String], bm25_score: f64, worst: f64) -> f64 {
+        let name_l = name.to_lowercase();
+        let mut bonus = 1.0_f64;
+        for term in terms {
+            if name_l == *term {
+                bonus += 6.0;
+            } else if name_l.starts_with(term.as_str()) {
+                bonus += 3.0;
+            } else if name_l.contains(term.as_str()) {
+                bonus += 1.5;
+            }
+        }
+        let magnitude = bm25_score.abs();
+        // `worst` is the weakest magnitude in the candidate pool; anything at or
+        // below it scores ~0 so the name bonus dominates. Higher bm25 => closer
+        // to 1.
+        let rank = if worst > 0.0 {
+            (magnitude / worst).min(1.0)
+        } else {
+            1.0
+        };
+        rank * bonus
     }
 
     /// FTS5 query restricted to one column, prefix-matched so partial identifiers hit.

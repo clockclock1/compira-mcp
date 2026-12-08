@@ -157,3 +157,34 @@ fn collects_vue_ecosystem_paths_from_src_and_packages() {
     assert!(!found.iter().any(|p| p.contains("docs/examples")));
     assert!(!found.iter().any(|p| p.contains("src/examples")));
 }
+
+#[test]
+fn excludes_underscore_example_directories_and_demo_file_names() {
+    // TDesign / Element Plus style demo folders.
+    assert!(!is_component_rel_path(
+        "packages/components/space/_example/break-line.vue",
+        true
+    ));
+    assert!(!is_component_rel_path(
+        "packages/components/button/_examples/basic.vue",
+        true
+    ));
+    assert!(!is_component_rel_path(
+        "packages/components/dialog/_demo/index.vue",
+        true
+    ));
+    // Demo-ish file names outside those folders.
+    assert!(!is_component_rel_path(
+        "src/components/button/button.example.vue",
+        true
+    ));
+    assert!(!is_component_rel_path(
+        "src/components/button/button_demo.vue",
+        true
+    ));
+    // Real components nested next to demo folders still pass.
+    assert!(is_component_rel_path(
+        "packages/components/button/src/button.vue",
+        true
+    ));
+}

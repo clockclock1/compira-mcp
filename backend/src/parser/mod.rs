@@ -75,17 +75,25 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
     let normalized = rel.replace('\\', "/");
     let lowered = normalized.to_ascii_lowercase();
 
-    // Directories that never hold shippable components.
+    // Directories that never hold shippable components. Underscore-prefixed
+    // demo folders (`_example`, `_examples`, `_demo`) are the TDesign / Element
+    // Plus convention and must be excluded too: indexing them makes demo
+    // snippets outrank the real component in `search_components`.
     const HARD_EXCLUDED_DIRS: &[&str] = &[
         "/node_modules/",
         "/demo/",
         "/demos/",
+        "/_demo/",
+        "/_demos/",
         "/docs/",
         "/doc/",
         "/test/",
         "/tests/",
+        "/__tests__/",
         "/example/",
         "/examples/",
+        "/_example/",
+        "/_examples/",
         "/playground/",
         "/scripts/",
         "/icons/",
@@ -103,15 +111,32 @@ pub fn is_component_rel_path(rel: &str, bulk: bool) -> bool {
         "/design/",
         "/tokens/",
     ];
+    // Same intent as HARD_EXCLUDED_DIRS, applied to the file name itself
+    // (`button.example.vue`, `space_demo.vue`).
+    const DEMO_FILE_MARKERS: &[&str] = &[
+        ".example.",
+        ".examples.",
+        ".demo.",
+        ".spec.",
+        ".test.",
+        "_example.",
+        "_examples.",
+        "_demo.",
+        "-example.",
+        "-examples.",
+        "-demo.",
+    ];
     if HARD_EXCLUDED_DIRS.iter().any(|dir| lowered.contains(dir))
         || lowered.contains("/__")
         || lowered.contains(".min.")
         || lowered.contains(".stories.")
         || lowered.contains(".d.")
+        || DEMO_FILE_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
     {
         return false;
     }
-
     let path = Path::new(rel);
     let ext = path
         .extension()
@@ -746,6 +771,18 @@ pub fn parse_paths_parallel(
     let work = || {
         relative_paths
             .par_iter()
+            .filter(|rel| {
+                // Explicit path lists (uploads, AI fetch plans, targeted sync)
+                // bypass `collect_component_paths`, so re-apply the same demo /
+                // test filtering here: otherwise `_example/*.vue` documents get
+                // indexed and pollute `search_components`.
+                let normalised = format!("/{}", rel.trim_start_matches("./").replace('\\', "/"));
+                if !is_component_rel_path(&normalised, false) {
+                    tracing::debug!("skip non-component path {rel}");
+                    return false;
+                }
+                true
+            })
             .filter_map(|rel| match parse_component_file(&library_id, &root, rel) {
                 Ok(item) => Some(item),
                 Err(e) => {
